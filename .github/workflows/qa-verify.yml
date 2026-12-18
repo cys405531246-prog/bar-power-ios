@@ -1,0 +1,81 @@
+name: Verify repeated credits and alert delivery plans
+on:
+  push:
+    branches: [qa/check-1-1-2]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      - name: Exercise release model with synthetic events
+        run: |
+          swiftc Core/MeterCore.swift Tools/ExtraQA/main.swift -o /tmp/meter-qa
+          /tmp/meter-qa
+          swift test
+  verify-device:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Select the iPhone Duo SDK
+        run: |
+          for dir in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode.app; do
+            if test -d "$dir"; then
+              export DEVELOPER_DIR="$dir/Contents/Developer"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build native iOS App (unsigned)
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project BarPower.xcodeproj -scheme BarPower -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee build.log
+      - name: Package unsigned IPA for personal re-signing
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APP="build/Build/Products/Release-iphoneos/BarPower.app"
+          test -f "$APP/BarPower"
+          plutil -p "$APP/Info.plist"
+          file "$APP/BarPower"
+          mkdir -p Payload
+          ditto "$APP" "Payload/BarPower.app"
+          ditto -c -k --keepParent Payload BarPower-unsigned.ipa
+          unzip -t BarPower-unsigned.ipa
+          python3 Tools/check_ipa.py BarPower-unsigned.ipa
+          shasum -a 256 BarPower-unsigned.ipa > BarPower-unsigned.ipa.sha256
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BarPower-IPA
+          path: |
+            BarPower-unsigned.ipa
+            BarPower-unsigned.ipa.sha256
+          retention-days: 30
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-log
+          path: build.log
+          if-no-files-found: ignore
+      - name: Validate version and SDK records
+        run: |
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile("BarPower-unsigned.ipa") as ipa:
+              p=plistlib.loads(ipa.read("Payload/BarPower.app/Info.plist"))
+              assert p["CFBundleShortVersionString"]=="1.1.2"
+              assert p["CFBundleVersion"]=="6"
+              print('SDK',p["DTSDKName"])
+          PY
