@@ -116,9 +116,9 @@ final class ReminderManager: ObservableObject {
         } catch { scheduleError = error.localizedDescription }
     }
 
-    private func content(floor: MeterFloor, title: String, body: String, paidAction: Bool) -> UNMutableNotificationContent {
+    private func content(floor: MeterFloor, name: String, title: String, body: String, paidAction: Bool) -> UNMutableNotificationContent {
         let c = UNMutableNotificationContent()
-        c.title = "\(floor.name)｜\(title)"
+        c.title = "\(name)｜\(title)"
         c.body = body
         c.sound = .default
         c.categoryIdentifier = paidAction ? "POWER_ALERT" : "POWER_READING"
@@ -127,7 +127,7 @@ final class ReminderManager: ObservableObject {
         return c
     }
 
-    private func request(for item: PowerNotice, source: String) -> UNNotificationRequest {
+    private func request(for item: PowerNotice, source: String, name: String) -> UNNotificationRequest {
         let title: String
         let body: String
         switch item.kind {
@@ -142,16 +142,16 @@ final class ReminderManager: ObservableObject {
             body = "按以往耗电速度推算，可能已到预警线。请核对电表并安排充值。"
         case .futureUrgent:
             title = "预计电量即将用尽"
-            body = "请尽快查看实际余量。已充值可长按通知，点「已交费」停止本层提醒。"
+            body = "请尽快查看实际余量。已充值可长按通知，点「已交费」停止这块表的提醒。"
         case .update:
             title = "该抄表了"
             body = "请拍照或手动输入最新剩余电量，校准用电预测。"
         case .afterPayment:
             title = "请补拍缴费后的电表"
-            body = "已停止旧预警，请更新余额以恢复本层用电预测。"
+            body = "已停止旧预警，请补填交费金额或更新余量。"
         }
-        let c = content(floor: item.floor, title: title, body: body, paidAction: item.allowsPayment)
-        c.userInfo = ["floor":item.floor.rawValue, "readingID":source]
+        let c = content(floor: item.floor, name:name, title: title, body: body, paidAction: item.allowsPayment)
+        c.userInfo = ["floor":item.floor.rawValue, "readingID":source,"meterName":name]
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval:item.delay, repeats:item.repeats)
         return UNNotificationRequest(identifier:item.id, content:c, trigger:trigger)
     }
@@ -164,7 +164,9 @@ final class ReminderManager: ObservableObject {
         guard !Task.isCancelled else { return }
         let managed = old.filter { $0.identifier.hasPrefix("power.") && $0.identifier != "power.test" }
         let enabled = book.settings.notificationEnabled && [.authorized,.provisional,.ephemeral].contains(status)
-        let notices = enabled ? PowerNotice.plan(book: book, now: Date()) : []
+        let capacity = max(0, 64 - (old.count - managed.count))
+        let plan = enabled ? PowerNotice.plan(book:book, now:Date()) : []
+        let notices = PowerNotice.scheduled(plan,limit:capacity)
         let desired = Set(notices.map(\.id))
         let obsolete = managed.filter { !desired.contains($0.identifier) }.map(\.identifier)
         if !obsolete.isEmpty { center.removePendingNotificationRequests(withIdentifiers: obsolete) }
@@ -174,7 +176,8 @@ final class ReminderManager: ObservableObject {
             let c = shown.request.content
             guard let key = c.userInfo["floor"] as? String, let floor = MeterFloor(rawValue:key) else { return false }
             return !enabled || book.pendingReadingAfterPayment(floor)
-                || (c.userInfo["readingID"] as? String) != book.lastReading(floor)?.id.uuidString
+                || (c.userInfo["readingID"] as? String) != book.alertSource(floor)
+                || (c.userInfo["meterName"] as? String) != book.settings.name(floor)
                 || (c.categoryIdentifier == "POWER_ALERT" && !notices.contains { $0.floor == floor && $0.allowsPayment && $0.repeats })
         }.map { $0.request.identifier }
         if !dismissed.isEmpty { center.removeDeliveredNotifications(withIdentifiers:dismissed) }
@@ -182,29 +185,28 @@ final class ReminderManager: ObservableObject {
         guard enabled else { return }
 
         let existing = Dictionary(uniqueKeysWithValues: managed.map { ($0.identifier,$0) })
-        let capacity = max(0, 64 - (old.count - managed.count))
-        var sources: [MeterFloor:String] = [:]
-        for floor in MeterFloor.allCases {
-            sources[floor] = book.lastReading(floor)?.id.uuidString ?? ""
+        if notices.count < plan.count {
+            scheduleError = "已优先安排各表近期预警。多表共享预排额度，请在收到提醒后打开 App 续排。"
         }
-        for item in notices.prefix(capacity) {
+        for item in notices {
             guard !Task.isCancelled else { return }
-            let source = sources[item.floor] ?? ""
+            let source = book.alertSource(item.floor)
+            let name = book.settings.name(item.floor)
             let prefix = "power.\(item.floor.rawValue)."
             if item.key == "urgentNow" || item.key == "warningNow" {
                 let ongoing = prefix + (item.key == "urgentNow" ? "urgentHourly" : "warning")
                 if let previous = existing[ongoing], previous.trigger?.repeats == true,
-                   (previous.content.userInfo["readingID"] as? String) == source { continue }
+                   (previous.content.userInfo["readingID"] as? String) == source, (previous.content.userInfo["meterName"] as? String) == name { continue }
             }
             if let previous = existing[item.id],
                previous.trigger?.repeats == item.repeats,
-               (previous.content.userInfo["readingID"] as? String) == source {
+               (previous.content.userInfo["readingID"] as? String) == source, (previous.content.userInfo["meterName"] as? String) == name {
                 if item.repeats { continue }
                 if let oldTrigger = previous.trigger as? UNTimeIntervalNotificationTrigger,
                    let when = oldTrigger.nextTriggerDate(), abs(when.timeIntervalSinceNow - item.delay) < 10 { continue }
             }
             // Identical request IDs update in place, leaving other floors' timers intact.
-            do { try await center.add(request(for:item,source:source)) }
+            do { try await center.add(request(for:item,source:source,name:name)) }
             catch { scheduleError = error.localizedDescription }
         }
     }

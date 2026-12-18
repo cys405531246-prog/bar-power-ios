@@ -50,13 +50,25 @@ final class MeterStore: ObservableObject {
     }
 
     @discardableResult
-    func addReading(floor: MeterFloor, balance: Double, date: Date, source: ReadingSource) -> Bool {
-        guard date <= Date().addingTimeInterval(60), date.timeIntervalSince1970.isFinite else {
+    func addReadings(_ records: [MeterReading]) -> Bool {
+        guard !records.isEmpty, records.allSatisfy({ $0.date <= Date().addingTimeInterval(60) }) else {
             errorMessage = "抄表时间不能晚于当前时间。"
             return false
         }
         var next = book
-        next.readings.append(MeterReading(floor: floor, date: date, balance: balance, source: source))
+        next.readings += records
+        return commit(next)
+    }
+
+    func saveProfile(_ item: MeterProfile) -> Bool {
+        guard let next = book.withProfile(item) else { return false }
+        return commit(next)
+    }
+
+    func removeEmptyMeter(_ id: MeterFloor) -> Bool {
+        guard book.floors.count > 1, book.lastReading(id) == nil, book.lastRecharge(id) == nil else { return false }
+        var next = book
+        next.settings.meters = book.settings.profiles.filter { $0.id != id }
         return commit(next)
     }
 
@@ -76,17 +88,12 @@ final class MeterStore: ObservableObject {
     }
 
     @discardableResult
-    func addRecharge(floor: MeterFloor, date: Date = Date(), amount: Double?, addedKWh: Double?, afterBalance: Double?, note: String = "") -> Bool {
-        guard date <= Date().addingTimeInterval(60) else {
-            errorMessage = "缴费时间不能晚于当前时间。"
+    func saveRecharge(_ item: Recharge, afterBalance: Double? = nil) -> Bool {
+        guard item.date <= Date().addingTimeInterval(60) else {
+            errorMessage = "交费时间不能晚于当前时间。"
             return false
         }
-        var next = book
-        next.recharges.append(Recharge(floor: floor, date: date, amount: amount, addedKWh: addedKWh, note: note))
-        if let balance = afterBalance {
-            next.readings.append(MeterReading(floor: floor, date: date, balance: balance, source: .recharge))
-        }
-        return commit(next)
+        return commit(book.recording(item, measuredBalance:afterBalance))
     }
 
     @discardableResult

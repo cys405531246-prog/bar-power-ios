@@ -6,18 +6,24 @@ import sys,json
 d=json.load(sys.stdin)["devices"]
 pairs=[(k,x) for k,v in d.items() if "iOS-" in k for x in v if x["name"].startswith("iPhone")]
 assert pairs, "No iPhone simulator installed"
-print(max(pairs,key=lambda t:(t[0], "Pro" not in t[1]["name"], t[1]["name"]))[1]["udid"])')"
-xcrun simctl boot "$choose" || true
+pick=min(pairs,key=lambda t:("iOS-18-" not in t[0],t[0],"Pro" in t[1]["name"],t[1]["name"]))
+print(pick[1]["udid"])')"
+if [[ "${1:-}" == "prepare" ]]; then
+    xcrun simctl boot "$choose" || true
+    exit 0
+fi
 mkdir -p preview
 xcodebuild -project BarPower.xcodeproj -scheme BarPower -configuration Debug -destination "platform=iOS Simulator,id=$choose" -derivedDataPath sim-build CODE_SIGNING_ALLOWED=NO build > simulator.log 2>&1 || { tail -100 simulator.log; exit 1; }
 xcrun simctl bootstatus "$choose" -b
 xcrun simctl install "$choose" sim-build/Build/Products/Debug-iphonesimulator/BarPower.app
 app=com.nightoffice.barpower
 launch() {
-    xcrun simctl launch --terminate-running-process "$choose" "$app" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
+    result="$(xcrun simctl launch --terminate-running-process "$choose" "$app" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)"
+    echo "$result"
+    pid="${result##* }"
     sleep 6
     xcrun simctl io "$choose" screenshot "preview/$1.png"
-    xcrun simctl spawn "$choose" launchctl list | grep "$app" | grep -E '^[0-9]+' || { echo "App did not stay running"; exit 1; }
+    kill -0 "$pid" || { echo "App did not stay running"; exit 1; }
 }
 launch Welcome
 xcrun simctl terminate "$choose" "$app"
@@ -33,7 +39,11 @@ for floor,value,usage in [('one',980,54),('two',88,39)]:
     for d in range(3,-1,-1):
         reads.append(dict(id=str(uuid.uuid4()),date=t-d*86400,floor=floor,balance=value+d*usage,source="manual"))
 settings=dict(pricePerKWh=0.8,warningKWh=200,warningDays=3,urgentKWh=100,urgentDays=1,staleHours=72,notificationEnabled=False,openHour=19,closeHour=2,timeZoneIdentifier="Asia/Shanghai")
-(root/'meter-book.json').write_text(json.dumps(dict(settings=settings,readings=reads,recharges=[])))
+other=str(uuid.uuid4()).upper()
+settings['meters']=[dict(id="one",name="一楼",price=0.8),dict(id="two",name="二楼",price=1.1),dict(id=other,name="分店",price=1.25)]
+reads.append(dict(id=str(uuid.uuid4()),date=t,floor=other,balance=61,source="manual"))
+paid=[dict(id=str(uuid.uuid4()),floor="one",date=t+30,amount=240,addedKWh=300,conversionPrice=0.8,note="")]
+(root/'meter-book.json').write_text(json.dumps(dict(settings=settings,readings=reads,recharges=paid)))
 PY
 launch Sample
 xcrun simctl ui "$choose" appearance dark

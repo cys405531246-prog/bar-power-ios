@@ -6,222 +6,177 @@ struct ReadingForm: View {
     @EnvironmentObject private var store: MeterStore
     @Environment(\.dismiss) private var dismiss
     @State private var floor: MeterFloor
-    @State private var value = ""
-    @State private var date = Date()
-    @State private var source: ReadingSource = .manual
-    @State private var selectedPhoto: PhotosPickerItem?
-    @State private var image: UIImage?
-    @State private var candidates: [OCRCandidate] = []
-    @State private var scanning = false
-    @State private var camera = false
+    @State private var session: EntrySession<UIImage>
+    @State private var cameraFloor: MeterFloor?
+    @State private var confirmBatch = false
     @State private var message: String?
-    @State private var scanID = UUID()
     @FocusState private var focused: Bool
     private let original: MeterReading?
 
     init(initialFloor: MeterFloor, existing: MeterReading? = nil) {
         original = existing
-        _floor = State(initialValue: existing?.floor ?? initialFloor)
+        let target = existing?.floor ?? initialFloor
+        _floor = State(initialValue:target)
+        var model = EntrySession<UIImage>()
         if let existing {
-            _value = State(initialValue: String(format: "%.2f", existing.balance))
-            _date = State(initialValue: existing.date)
-            _source = State(initialValue: existing.source)
-        }
+            model[target] = .init(value:String(format:"%.2f",existing.balance),date:existing.date,source:existing.source)
+        } else { model[target] = EntryDraft() }
+        _session = State(initialValue:model)
     }
-    var parsed: Double? { AmountParser.value(value) }
-
+    private var settings: MeterSettings { store.book.settings }
+    private var pending: [MeterFloor] { session.pending(store.book.floors) }
+    private var ready: [MeterReading]? { session.records(store.book.floors) }
+    private var summary: String {
+        pending.map { id in
+            let d = session[id]
+            return settings.name(id) + "  " + (d.token != nil ? "识别中" : d.parsed.map { $0.kwhText + " 度" } ?? "待确认")
+        }.joined(separator:"\n")
+    }
     var body: some View {
         Form {
-            Section("楼层") {
-                Picker("电表", selection: $floor) {
-                    ForEach(MeterFloor.allCases) { Text($0.name).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            }
             Section {
-                HStack(spacing: 12) {
-                    Button {
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) { camera = true }
-                        else { message = "此设备摄像头不可用，请从相册选择。"}
-                    } label: {
-                        Label("拍电表", systemImage: "camera.fill").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent).tint(PowerTheme.mint)
-                    PhotosPicker(selection: $selectedPhoto, matching: .images) {
-                        Label("选照片", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
+                if original == nil {
+                    MeterSelector(settings:settings,selected:$floor)
+                } else {
+                    LabeledContent("电表",value:settings.name(floor))
                 }
-                if let image {
-                    Image(uiImage: image).resizable().scaledToFit()
-                        .frame(maxHeight: 235).frame(maxWidth: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                if pending.count > 1 || (pending.count == 1 && pending.first != floor) {
+                    Text(summary).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                if scanning {
-                    HStack { ProgressView(); Text("正在识别电表数字…").foregroundStyle(.secondary) }
-                }
-                if !candidates.isEmpty {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text("识别结果（点选或在下方手动更正）").font(.caption).foregroundStyle(.secondary)
-                        ForEach(candidates.prefix(5)) { candidate in
-                            Button {
-                                value = candidate.text
-                                source = .photo
-                            } label: {
-                                HStack {
-                                    Text(candidate.text).monospacedDigit().font(.body.weight(.medium))
-                                    Spacer()
-                                    if value == candidate.text { Image(systemName: "checkmark.circle.fill").foregroundStyle(PowerTheme.mint) }
-                                }
-                            }.buttonStyle(.plain)
-                        }
-                    }
-                }
-            } header: { Text("拍照识别") } footer: {
-                Text("尽量靠近数字显示区域，减少玻璃反光。红色数码管可能识别不准，保存前请确认小数点与楼层。照片仅在设备内处理。")
-            }
-            Section("剩余电量") {
-                HStack {
-                    TextField("输入仪表余量", text: $value)
-                        .keyboardType(.decimalPad)
-                        .font(.system(.title2, design: .rounded, weight: .semibold))
-                        .monospacedDigit()
-                        .focused($focused)
-                    Text("度").foregroundStyle(.secondary)
-                }
-                DatePicker("抄表时间", selection: $date, in: ...Date(), displayedComponents: [.date, .hourAndMinute])
-                if let previous = store.book.lastReading(floor), let parsed, parsed > previous.balance, date > previous.date {
-                    Text("读数高于上次，若刚充值请先记录缴费；未记录的增量不会被当作负耗电。")
-                        .font(.caption).foregroundStyle(PowerTheme.warning)
+            } footer: {
+                if original == nil && store.book.floors.count > 1 {
+                    Text("可切换电表继续录入，每块表分别保留照片和数字。")
                 }
             }
+            photoSection(floor)
+            readingSection(floor)
         }
         .navigationTitle(original == nil ? "录入电量" : "修改读数")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("保存") {
-                    guard let parsed else { return }
-                    let saved: Bool
-                    if let original {
-                        saved = store.updateReading(original.id, floor: floor, balance: parsed, date: date, source: source)
-                    } else {
-                        saved = store.addReading(floor: floor, balance: parsed, date: date, source: source)
-                    }
-                    if saved { dismiss() }
-                }.disabled(parsed == nil || scanning)
+            ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement:.confirmationAction) {
+                Button(pending.count > 1 ? "保存 \(pending.count) 条" : "保存") {
+                    focused = false
+                    if pending.count > 1 || pending.first != floor { confirmBatch = true }
+                    else { save() }
+                }.disabled(ready == nil)
             }
-            ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { focused = false } }
+            ToolbarItemGroup(placement:.keyboard) { Spacer(); Button("完成") { focused = false } }
         }
-        .fullScreenCover(isPresented: $camera) {
-            CameraCapture(onPhoto: { photo in camera = false; scan(photo) },
-                          onCancel: { camera = false })
-                .ignoresSafeArea()
+        .onChange(of:floor) { _, id in
+            focused = false
+            if !session[id].started { session[id] = EntryDraft() }
         }
-        .onChange(of: selectedPhoto) { _, item in
-            guard let item else { return }
-            Task {
-                do {
-                    guard let bytes = try await item.loadTransferable(type: Data.self), let photo = UIImage(data: bytes) else {
-                        message = "无法读取这张图片。"; return
-                    }
-                    scan(photo)
-                } catch { message = "读取照片失败：\(error.localizedDescription)" }
-            }
+        .fullScreenCover(item:$cameraFloor) { target in
+            CameraCapture(onPhoto:{ photo in
+                cameraFloor = nil
+                let token = session.begin(target,at:original == nil ? Date() : nil)
+                scan(photo,for:target,token:token)
+            },onCancel:{ cameraFloor = nil }).ignoresSafeArea()
         }
-        .alert("拍照识别", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
-            Button("确定", role: .cancel) { message = nil }
+        .alert("核对电表和读数",isPresented:$confirmBatch) {
+            Button("确认保存") { save() }
+            Button("返回检查",role:.cancel) {}
+        } message: { Text(summary) }
+        .alert("电力管家",isPresented:Binding(get:{ message != nil },set:{ if !$0 { message = nil } })) {
+            Button("知道了",role:.cancel) {}
         } message: { Text(message ?? "") }
     }
 
-    private func scan(_ photo: UIImage) {
-        let token = UUID()
-        scanID = token
-        image = photo
-        candidates = []
-        value = ""
-        scanning = true
-        source = .photo
-        if original == nil { date = Date() }
-        focused = false
-        Task {
+    private func save() {
+        guard let values = ready else { return }
+        let ok: Bool
+        if let original,let row = values.first {
+            ok = store.updateReading(original.id,floor:row.floor,balance:row.balance,date:row.date,source:row.source)
+        } else { ok = store.addReadings(values) }
+        if ok { dismiss() } else { message = store.errorMessage }
+    }
+
+    // Capture the ID as a value before the picker starts loading an iCloud item.
+    private func selection(for target: MeterFloor) -> Binding<PhotosPickerItem?> {
+        Binding(get:{ nil },set:{ item in
+            guard let item else { return }
+            focused = false
+            let token = session.begin(target,at:original == nil ? Date() : nil)
+            Task { @MainActor in
+                if let data = try? await item.loadTransferable(type:Data.self), let photo = UIImage(data:data) {
+                    scan(photo,for:target,token:token)
+                } else { session.finish(target,token:token,values:[]) }
+            }
+        })
+    }
+    private func scan(_ photo: UIImage, for target: MeterFloor, token: UUID) {
+        guard session.attach(photo,to:target,token:token) else { return }
+        Task { @MainActor in
             let values = await MeterOCR.recognize(photo)
-            guard scanID == token else { return }
-            scanning = false
-            candidates = values
-            if let best = values.first {
-                value = best.text
-            } else {
-                source = .manual
-                message = "没有可靠识别出数字，请在下方手动录入。"
-            }
+            session.finish(target,token:token,values:values.map(\.text))
         }
     }
-}
 
-struct RechargeForm: View {
-    @EnvironmentObject private var store: MeterStore
-    @EnvironmentObject private var reminders: ReminderManager
-    @Environment(\.dismiss) private var dismiss
-    @State private var floor: MeterFloor
-    @State private var date = Date()
-    @State private var amount = ""
-    @State private var added = ""
-    @State private var balance = ""
-    @State private var note = ""
-    @FocusState private var focused: Bool
-
-    init(initialFloor: MeterFloor) { _floor = State(initialValue: initialFloor) }
-
-    private func valid(_ value: String) -> Bool {
-        value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || AmountParser.value(value) != nil
-    }
-
-    var body: some View {
-        Form {
-            Section("楼层") {
-                Picker("电表", selection: $floor) {
-                    ForEach(MeterFloor.allCases) { Text($0.name).tag($0) }
-                }.pickerStyle(.segmented)
-                DatePicker("缴费时间", selection: $date, in: ...Date(), displayedComponents: [.date, .hourAndMinute])
-            }
-            Section {
-                LabeledContent("实付金额（元）") {
-                    TextField("可不填", text: $amount).keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing).focused($focused)
-                }
-                LabeledContent("充值增加（度）") {
-                    TextField("可不填", text: $added).keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing).focused($focused)
-                }
-                LabeledContent("充值后剩余（度）") {
-                    TextField("可稍后抄表", text: $balance).keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing).focused($focused)
-                }
-                TextField("备注（选填）", text: $note)
-            } header: { Text("缴费记录") } footer: {
-                Text("确认已交费后，停止该楼层旧的低电量预警。如果没有填充值后余额，系统会等待下一次抄表后再重新预测。填写实际充值度数可以保留跨充值区间的耗电统计。")
-            }
-            Section {
+    private func photoSection(_ id: MeterFloor) -> some View {
+        let draft = session[id]
+        return Section {
+            HStack(spacing:12) {
                 Button {
-                    if store.addRecharge(floor: floor, date: date, amount: AmountParser.value(amount),
-                                         addedKWh: AmountParser.value(added), afterBalance: AmountParser.value(balance), note: note) {
-                        reminders.dismissDeliveredFloor(floor)
-                        dismiss()
-                    }
-                } label: {
-                    Label("确认已交费", systemImage: "checkmark.circle.fill").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent).tint(PowerTheme.mint)
-                .disabled(!valid(amount) || !valid(added) || !valid(balance))
+                    focused = false
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) { cameraFloor = id }
+                    else { message = "摄像头不可用，请从相册选择。" }
+                } label: { Label("拍电表",systemImage:"camera.fill").frame(maxWidth:.infinity) }
+                    .buttonStyle(.borderedProminent).tint(PowerTheme.mint)
+                PhotosPicker(selection:selection(for:id),matching:.images) {
+                    Label("选照片",systemImage:"photo.on.rectangle").frame(maxWidth:.infinity)
+                }.buttonStyle(.bordered).id(id)
             }
-        }
-        .navigationTitle("已交费")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-            ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { focused = false } }
+            if let image = draft.photo {
+                Image(uiImage:image).resizable().scaledToFit().frame(maxHeight:190).frame(maxWidth:.infinity)
+                    .clipShape(RoundedRectangle(cornerRadius:10)).id(id)
+            }
+            if draft.token != nil {
+                HStack { ProgressView(); Text("正在识别 \(settings.name(id))…") }
+            } else if let issue = draft.issue {
+                Text(issue).font(.callout).foregroundStyle(PowerTheme.warning)
+            }
+            if draft.candidates.count > 1 {
+                ForEach(draft.candidates.prefix(5),id:\.self) { candidate in
+                    Button {
+                        session[id].value = candidate
+                        session[id].source = .photo
+                    } label: {
+                        HStack {
+                            Text(candidate).monospacedDigit()
+                            Spacer()
+                            if draft.value == candidate { Image(systemName:"checkmark.circle.fill") }
+                        }
+                    }.buttonStyle(.plain)
+                }
+            }
+        } header: { Text("\(settings.name(id)) · 拍照识别") }
+          footer: { Text("照片只在本机识别。请核对电表、小数点和抄表时间。") }
+    }
+
+    private func readingSection(_ id: MeterFloor) -> some View {
+        let draft = session[id]
+        return Section("剩余电量") {
+            HStack {
+                TextField("输入仪表余量",text:Binding(get:{ session[id].value },set:{ text in
+                    session[id].value = text
+                    session[id].source = .manual
+                    session[id].issue = nil
+                }))
+                .keyboardType(.decimalPad).font(.title2.weight(.semibold)).monospacedDigit()
+                .focused($focused).disabled(draft.token != nil).id(id)
+                Text("度").foregroundStyle(.secondary)
+            }
+            DatePicker("抄表时间",selection:Binding(get:{ session[id].date },set:{ session[id].date = $0 }),
+                       in:...Date(),displayedComponents:[.date,.hourAndMinute]).id(id)
+            if let previous = store.book.lastReading(id), let value = draft.parsed,
+               value > previous.balance, draft.date > previous.date, store.book.unmeasuredPayments(id).isEmpty {
+                Text("比上次读数高，若已交费请记得补录金额。").font(.caption).foregroundStyle(PowerTheme.warning)
+            }
+            if draft.started && original == nil {
+                Button("清空这块表的本次录入",role:.destructive) { session[id] = EntryDraft() }
+            }
         }
     }
 }

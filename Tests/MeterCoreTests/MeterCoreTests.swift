@@ -78,14 +78,14 @@ extension MeterCoreTests {
 
     func testFutureScheduleBudgetAndFirstTrigger() {
         var b = MeterBook()
-        for floor in MeterFloor.allCases {
+        for floor in b.floors {
             b.readings += [.init(floor:floor,date:t.addingTimeInterval(-86400),balance:550),
                            .init(floor:floor,date:t,balance:450)]
         }
         let notices = PowerNotice.plan(book:b,now:t)
         XCTAssertLessThanOrEqual(notices.count,62)
         XCTAssertEqual(Set(notices.map(\.id)).count,notices.count)
-        for floor in MeterFloor.allCases {
+        for floor in b.floors {
             let future = notices.filter { $0.floor == floor && $0.kind == .futureUrgent }
             XCTAssertEqual(future.count,28)
             XCTAssertEqual(future.first?.delay ?? -1,84*3600,accuracy:0.01)
@@ -127,5 +127,124 @@ extension MeterCoreTests {
         XCTAssertNil(f.daysLeft)
         XCTAssertEqual(PowerNotice.plan(book:b,now:t).map(\.kind),[.update])
         XCTAssertNil(AmountParser.value("1e3"))
+    }
+}
+
+extension MeterCoreTests {
+    func testLegacyJSONAndNamedMeterRoundTrip() throws {
+        let old = """
+        {"settings":{"pricePerKWh":0.92,"warningKWh":200,"warningDays":3,"urgentKWh":100,"urgentDays":1,"staleHours":72,"openHour":19,"closeHour":2,"notificationEnabled":true,"timeZoneIdentifier":"Asia/Shanghai"},"readings":[{"id":"\(UUID().uuidString)","floor":"one","date":123456789,"balance":990,"source":"photo"}],"recharges":[]}
+        """
+        var b = try JSONDecoder().decode(MeterBook.self,from:Data(old.utf8))
+        XCTAssertTrue(b.validated())
+        XCTAssertEqual(b.floors,[.one,.two])
+        XCTAssertEqual(b.settings.price(.two),0.92)
+        var third = MeterProfile(name:"南门店",price:1.2)
+        b = try XCTUnwrap(b.withProfile(third))
+        XCTAssertNil(b.withProfile(.init(name:" 南门店 ",price:1)))
+        XCTAssertNil(b.withProfile(.init(name:"零",price:0)))
+        b.readings.append(.init(floor:third.id,date:t,balance:88))
+        third.name = "东门"
+        b = try XCTUnwrap(b.withProfile(third))
+        XCTAssertEqual(b.settings.name(third.id),"东门")
+        XCTAssertEqual(b.lastReading(third.id)?.balance,88)
+        XCTAssertEqual(b.lastReading(.one)?.balance,990)
+        let restored = try JSONDecoder().decode(MeterBook.self,from:JSONEncoder().encode(b))
+        XCTAssertEqual(restored,b)
+        XCTAssertTrue(PowerNotice.plan(book:restored,now:t).contains { $0.floor == third.id && $0.repeats && $0.delay == 3600 })
+    }
+    func testIndependentImageAndLateResults() throws {
+        var session = EntrySession<String>()
+        let first = session.begin(.one,at:t)
+        XCTAssertTrue(session.attach("A",to:.one,token:first))
+        XCTAssertNil(session[.two].photo)
+        let stale = session.begin(.two,at:t)
+        let current = session.begin(.two,at:t.addingTimeInterval(30))
+        XCTAssertFalse(session.attach("stale",to:.two,token:stale))
+        XCTAssertTrue(session.attach("B",to:.two,token:current))
+        session.finish(.two,token:current,values:["234.56"])
+        XCTAssertNil(session.records([.one,.two]))
+        session.finish(.one,token:first,values:["789.01"])
+        session.finish(.two,token:stale,values:["9999"])
+        let readings = try XCTUnwrap(session.records([.one,.two]))
+        XCTAssertEqual(readings.map(\.balance),[789.01,234.56])
+        XCTAssertEqual(readings.map(\.date),[t,t.addingTimeInterval(30)])
+        XCTAssertEqual(session[.one].photo,"A")
+        XCTAssertEqual(session[.two].photo,"B")
+        session[.one] = EntryDraft()
+        XCTAssertEqual(session.records([.one,.two])?.map(\.floor),[.two])
+    }
+    func testCashForecastAndRepricingWithoutArtificialReadings() throws {
+        var b = MeterBook()
+        b = try XCTUnwrap(b.withProfile(.init(id:.two,name:"西厅",price:1.25)))
+        for floor in b.floors {
+            b.readings += [.init(floor:floor,date:t.addingTimeInterval(-86400),balance:140),
+                           .init(floor:floor,date:t,balance:92)]
+        }
+        let paid = t.addingTimeInterval(3600)
+        for floor in b.floors {
+            b = b.recording(.payment(floor:floor,date:paid,amount:400,actual:nil,price:b.settings.price(floor)))
+        }
+        XCTAssertEqual(b.readings.count,4)
+        XCTAssertEqual(b.lastRecharge(.one)?.addedKWh,500)
+        XCTAssertEqual(b.lastRecharge(.two)?.addedKWh,320)
+        b = try XCTUnwrap(b.withProfile(.init(id:.one,name:"前台",price:1.5)))
+        XCTAssertEqual(b.lastRecharge(.one)?.conversionPrice,0.8)
+        let now = t.addingTimeInterval(6*3600)
+        let west = MeterMath.forecast(book:b,floor:.two,now:now)
+        XCTAssertEqual(west.estimatedBalance,400)
+        XCTAssertEqual(west.level,.normal)
+        XCTAssertEqual(west.daysLeft ?? 0,400.0/48.0,accuracy:0.001)
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:now).estimatedBalance,580)
+        XCTAssertFalse(PowerNotice.plan(book:b,now:now).contains { $0.kind == .urgent })
+        let second = now.addingTimeInterval(3600)
+        b = b.recording(.payment(floor:.two,date:second,amount:400,actual:301,price:1.25))
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.two,now:second).estimatedBalance,699)
+        b.readings.append(.init(floor:.two,date:t.addingTimeInterval(86400),balance:665))
+        XCTAssertEqual(MeterMath.intervals(book:b,floor:.two).last?.used,48)
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.two,now:t.addingTimeInterval(86400)).credited,0)
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.two,now:now).estimatedBalance,400)
+    }
+    func testUnknownPaymentIsResolvableWithoutDoubleCounting() throws {
+        var b = MeterBook()
+        b.readings = [.init(floor:.one,date:t,balance:40)]
+        let d = t.addingTimeInterval(7200)
+        let unknown = Recharge(floor:.one,date:d,amount:nil,addedKWh:nil)
+        b = b.recording(unknown)
+        XCTAssertTrue(b.pendingReadingAfterPayment(.one))
+        var fixed = Recharge.payment(floor:.one,date:d,amount:100,actual:nil,price:0.8)
+        fixed.id = unknown.id
+        b = b.recording(fixed)
+        XCTAssertEqual(b.recharges.count,1)
+        let f = MeterMath.forecast(book:b,floor:.one,now:d)
+        XCTAssertNil(f.estimatedBalance)
+        XCTAssertEqual(f.unadjustedTotal,165)
+        XCTAssertNil(f.daysLeft)
+        XCTAssertEqual(f.level,.warning)
+        XCTAssertNil(Recharge.payment(floor:.one,date:d,amount:100,actual:nil,price:0).addedKWh)
+        b = b.recording(fixed,measuredBalance:154)
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:d).shownBalance,154)
+        XCTAssertEqual(MeterMath.intervals(book:b,floor:.one).first?.used,11)
+    }
+    func testManyMetersHaveFairPrebookingAndCosts() throws {
+        var b = MeterBook()
+        for i in 1...4 { b = try XCTUnwrap(b.withProfile(.init(name:"表\(i)",price:Double(i)))) }
+        let now = b.settings.businessCalendar.date(from:DateComponents(year:2026,month:12,day:12,hour:12))!
+        for meter in b.floors {
+            b.readings += [.init(floor:meter,date:now.addingTimeInterval(-86400),balance:600),
+                           .init(floor:meter,date:now,balance:500)]
+        }
+        let plan = PowerNotice.plan(book:b,now:now)
+        let budget = PowerNotice.scheduled(plan,limit:63)
+        XCTAssertEqual(budget.count,63)
+        for m in b.floors {
+            XCTAssertTrue(budget.contains { $0.floor == m && $0.key == "futureUrgent.0" })
+        }
+        XCTAssertEqual(MeterMath.monthlyCost(book:b,floors:b.floors,now:now),1160,accuracy:0.001)
+        b.settings.quietWhenForecasting = true
+        XCTAssertFalse(PowerNotice.plan(book:b,now:now).contains { $0.kind == .update })
+        b.readings.append(.init(floor:.one,date:now.addingTimeInterval(90),balance:70))
+        let short = PowerNotice.scheduled(PowerNotice.plan(book:b,now:now.addingTimeInterval(90)),limit:1)
+        XCTAssertEqual(short.first?.key,"urgentHourly")
     }
 }

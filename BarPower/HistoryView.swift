@@ -25,6 +25,7 @@ private enum HistoryEntry: Identifiable {
 
 struct HistoryView: View {
     @EnvironmentObject private var store: MeterStore
+    let onComplete: (Recharge) -> Void
     let onNew: (MeterFloor) -> Void
     let onEdit: (MeterReading) -> Void
     @State private var selection = "all"
@@ -38,10 +39,10 @@ struct HistoryView: View {
     var body: some View {
         List {
             Section {
-                Picker("楼层", selection: $selection) {
+                Picker("电表", selection: $selection) {
                     Text("全部").tag("all")
-                    ForEach(MeterFloor.allCases) { Text($0.name).tag($0.rawValue) }
-                }.pickerStyle(.segmented)
+                    ForEach(store.book.floors) { Text(store.book.settings.name($0)).tag($0.rawValue) }
+                }.pickerStyle(.menu)
             }
             if entries.isEmpty {
                 ContentUnavailableView("没有记录", systemImage: "list.clipboard", description: Text("抄表和缴费记录会显示在这里。"))
@@ -53,6 +54,8 @@ struct HistoryView: View {
                             if case .reading(let reading) = entry {
                                 Button { onEdit(reading) } label: { row(entry) }
                                     .buttonStyle(.plain)
+                            } else if case .recharge(let charge) = entry, charge.addedKWh == nil {
+                                Button { onComplete(charge) } label: { row(entry) }.buttonStyle(.plain)
                             } else { row(entry) }
                         }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -62,12 +65,15 @@ struct HistoryView: View {
                 }
             }
         }
+        .onChange(of:store.book.floors) { _, ids in
+            if !ids.contains(where:{ $0.rawValue == selection }) { selection = "all" }
+        }
         .navigationTitle("历史记录")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    ForEach(MeterFloor.allCases) { floor in
-                        Button("\(floor.name)抄表") { onNew(floor) }
+                    ForEach(store.book.floors) { floor in
+                        Button("\(store.book.settings.name(floor))抄表") { onNew(floor) }
                     }
                 } label: { Image(systemName: "plus.circle.fill").font(.title2) }
             }
@@ -96,7 +102,7 @@ struct HistoryView: View {
                 Image(systemName: reading.source == .photo ? "camera.circle.fill" : "gauge.with.dots.needle.50percent")
                     .foregroundStyle(PowerTheme.mint).font(.title2).frame(width: 34)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(reading.floor.name) · 抄表").font(.body.weight(.medium))
+                    Text("\(store.book.settings.name(reading.floor)) · 抄表").font(.body.weight(.medium))
                     Text("\(reading.date.meterDateText) · \(reading.source.label)").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -107,7 +113,7 @@ struct HistoryView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.blue).font(.title2).frame(width: 34)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(charge.floor.name) · 已交费").font(.body.weight(.medium))
+                    Text("\(store.book.settings.name(charge.floor)) · 已交费").font(.body.weight(.medium))
                     Text(charge.date.meterDateText + (charge.note.isEmpty ? "" : " · " + charge.note))
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -115,8 +121,9 @@ struct HistoryView: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     Text(charge.amount?.moneyText ?? "已标记").font(.subheadline.weight(.semibold))
                     if let added = charge.addedKWh {
-                        Text("+\(added.kwhText) 度").font(.caption).foregroundStyle(.secondary)
-                    }
+                        Text((charge.conversionPrice == nil ? "+" : "约 +") + added.kwhText + " 度").font(.caption).foregroundStyle(.secondary)
+                        if let price = charge.conversionPrice { Text("\(price.priceText) 元/度").font(.caption2).foregroundStyle(.secondary) }
+                    } else { Text("补填金额").font(.caption).foregroundStyle(PowerTheme.mint) }
                 }
             }.padding(.vertical, 3)
         }

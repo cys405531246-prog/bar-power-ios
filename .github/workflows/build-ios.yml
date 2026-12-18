@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Verify Xcode
         run: xcodebuild -version && swift --version
+      - name: Start iPhone simulator while testing
+        run: bash Tools/smoke.sh prepare
       - name: Test calculation engine
         run: |
           swift test
@@ -69,7 +71,7 @@ jobs:
           path: build.log
           if-no-files-found: ignore
       - name: Run iPhone simulator smoke test with synthetic data
-        timeout-minutes: 7
+        timeout-minutes: 16
         run: bash Tools/smoke.sh
       - name: Upload simulator previews
         if: always()

@@ -13,9 +13,24 @@ struct SettingsView: View {
     @State private var pendingRestore: MeterBook?
     @State private var info: String?
     @State private var loaded = false
+    @State private var editMeter: MeterProfile?
+    @State private var addMeter = false
 
     var body: some View {
         Form {
+            Section("电表与电价") {
+                ForEach(store.book.settings.profiles) { item in
+                    Button { editMeter = item } label: {
+                        HStack {
+                            Text(item.name).foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(item.price.priceText) 元/度").foregroundStyle(.secondary)
+                            Image(systemName:"chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                Button { addMeter = true } label: { Label("添加电表",systemImage:"plus") }
+            }
             Section {
                 Toggle("开启电费提醒", isOn: $draft.notificationEnabled)
                 LabeledContent("系统通知权限", value: reminders.statusText)
@@ -32,7 +47,7 @@ struct SettingsView: View {
                 }
                 .disabled(![.authorized, .provisional, .ephemeral].contains(reminders.authorization))
             } header: { Text("通知") } footer: {
-                Text("通知由 iPhone 本地调度，不需要联网。实际进入紧急状态后，每小时重复提醒，直到标记已交费。未来的预测预警会预先安排 28 次小时提醒，打开 App 后自动接续。系统专注模式、通知权限或签名失效可能影响展示。")
+                Text("通知由 iPhone 本地调度，不需要联网。实际进入紧急状态后，每小时重复提醒，直到标记已交费。尚未进入紧急状态时，每表最多预排 28 次小时提醒，多表共享通知额度。打开 App 会重新安排。系统专注模式、通知权限或签名失效可能影响展示。")
             }
             Section("普通预警 · 每日") {
                 numeric("剩余电量（度）", value: $draft.warningKWh)
@@ -43,7 +58,10 @@ struct SettingsView: View {
                 numeric("剩余天数", value: $draft.urgentDays)
             }
             Section("经营参数") {
-                numeric("电价（元/度）", value: $draft.pricePerKWh)
+                Toggle("预测稳定时减少抄表提醒",isOn:Binding(
+                    get:{ draft.quietWhenForecasting ?? false },set:{ draft.quietWhenForecasting = $0 }))
+                Text("开启后，有全天样本或能区分营业和闭店耗电的电表会跳过定期抄表提醒。低电量预警照常发送。")
+                    .font(.caption).foregroundStyle(.secondary)
                 numeric("读数更新间隔（小时）", value: $draft.staleHours)
                 Stepper("营业开始：\(String(format: "%02d:00", draft.openHour))", value: $draft.openHour, in: 0...23)
                 Stepper("营业结束：\(String(format: "%02d:00", draft.closeHour))", value: $draft.closeHour, in: 0...23)
@@ -61,12 +79,14 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                LabeledContent("版本", value: "1.0.2")
+                LabeledContent("版本", value: "1.1.0")
                 Text("预测来源是你确认过的读数与充值记录，不是电表的联网实时数据。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .navigationTitle("设置")
+        .sheet(item:$editMeter) { profile in NavigationStack { MeterEditor(profile) } }
+        .sheet(isPresented:$addMeter) { NavigationStack { MeterEditor() } }
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("保存") {
@@ -80,7 +100,11 @@ struct SettingsView: View {
             }
         }
         .onAppear { if !loaded { draft = store.book.settings; loaded = true } }
-        .onChange(of: store.book.settings) { _, s in draft = s }
+        .onChange(of: store.book.settings) { before, s in
+            var adjusted = before
+            adjusted.meters = s.meters
+            if adjusted == s { draft.meters = s.meters } else { draft = s }
+        }
         .fileExporter(isPresented: $exporting, document: backup, contentType: .json, defaultFilename: "BarPower-Backup") { result in
             if case .failure(let error) = result { info = "备份导出失败：\(error.localizedDescription)" }
         }

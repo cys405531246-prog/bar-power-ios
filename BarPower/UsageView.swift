@@ -13,7 +13,7 @@ struct UsageView: View {
     @State private var selection = "all"
 
     private var floors: [MeterFloor] {
-        selection == "all" ? MeterFloor.allCases : MeterFloor.allCases.filter { $0.rawValue == selection }
+        selection == "all" ? store.book.floors : store.book.floors.filter { $0.rawValue == selection }
     }
     private var points: [UsagePoint] {
         let cutoff = Date().addingTimeInterval(-14 * 86400)
@@ -28,10 +28,10 @@ struct UsageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Picker("楼层", selection: $selection) {
+                Picker("电表", selection: $selection) {
                     Text("全部").tag("all")
-                    ForEach(MeterFloor.allCases) { Text($0.name).tag($0.rawValue) }
-                }.pickerStyle(.segmented)
+                    ForEach(store.book.floors) { Text(store.book.settings.name($0)).tag($0.rawValue) }
+                }.pickerStyle(.menu)
                 Panel {
                     VStack(alignment: .leading, spacing: 15) {
                         Text("本月累计").font(.headline)
@@ -43,11 +43,11 @@ struct UsageView: View {
                         HStack {
                             StatCell(label: "已统计耗电", value: total.kwhText, unit: "度")
                             Divider()
-                            StatCell(label: "耗电成本估算", value: (total * store.book.settings.pricePerKWh).moneyText)
+                            StatCell(label: "耗电成本估算", value: MeterMath.monthlyCost(book:store.book,floors:floors).moneyText)
                         }
                         Divider()
                         StatCell(label: "本月已记录充值金额", value: charges.moneyText)
-                        Text("耗电成本按设置中的单价计算；跨月抄表区间按时间比例估算。充值金额与耗电费用不是同一概念。")
+                        Text("各表按当前单价分别估算成本。跨月区间按时间比例分摊。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -66,9 +66,9 @@ struct UsageView: View {
                                     x: .value("抄表结束日", point.date, unit: .day),
                                     y: .value("耗电（度）", point.used)
                                 )
-                                .foregroundStyle(by: .value("楼层", point.floor.name))
+                                .foregroundStyle(by: .value("电表", store.book.settings.name(point.floor)))
                             }
-                            .chartForegroundStyleScale(["一楼": PowerTheme.mint, "二楼": Color.blue])
+                            .chartForegroundStyleScale(range: [PowerTheme.mint, Color.blue, .orange, .purple, .pink, .cyan])
                             .chartYAxisLabel("度")
                             .frame(height: 230)
                             Text("按每个有效抄表区间的结束日汇总，不是每个自然日的精确耗电。")
@@ -79,7 +79,7 @@ struct UsageView: View {
                 ForEach(floors) { floor in
                     Panel {
                         VStack(alignment: .leading, spacing: 13) {
-                            Text("\(floor.name) · 耗电模型").font(.headline)
+                            Text("\(store.book.settings.name(floor)) · 耗电模型").font(.headline)
                             if let rate = MeterMath.rate(book: store.book, floor: floor) {
                                 HStack {
                                     StatCell(label: "每小时均值", value: rate.averageHourly.kwhText, unit: "度")
@@ -115,6 +115,9 @@ struct UsageView: View {
             .padding(16).frame(maxWidth: 950).frame(maxWidth: .infinity)
         }
         .background(PowerTheme.background)
+        .onChange(of:store.book.floors) { _, ids in
+            if !ids.contains(where:{ $0.rawValue == selection }) { selection = "all" }
+        }
         .navigationTitle("用电统计")
     }
 }
