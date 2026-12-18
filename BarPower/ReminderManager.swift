@@ -42,6 +42,7 @@ final class ReminderDelegate: NSObject, UNUserNotificationCenterDelegate {
                 // reading and commits the payment before retiring its alerts.
                 let source = response.notification.request.content.userInfo["readingID"] as? String
                 Task { @MainActor in
+                    Diagnostics.shared.note("notice.paymentTapped",floor)
                     ReminderBridge.shared.action = ReminderAction(kind: .paid, floor: floor, readingID: source)
                 }
             } else if response.actionIdentifier == "NEW_READING" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
@@ -63,6 +64,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 final class ReminderManager: ObservableObject {
     @Published private(set) var authorization: UNAuthorizationStatus = .notDetermined
     @Published private(set) var scheduleError: String?
+    private var latestBook: MeterBook?
     private var refreshTask: Task<Void, Never>?
     private let center = UNUserNotificationCenter.current()
 
@@ -79,13 +81,15 @@ final class ReminderManager: ObservableObject {
         do {
             _ = try await center.requestAuthorization(options: [.alert, .sound, .badge])
             authorization = await center.notificationSettings().authorizationStatus
+            Diagnostics.shared.note("notice.permission",nil,authorization.rawValue)
         } catch {
             scheduleError = error.localizedDescription
         }
-        refresh(book)
+        refresh(latestBook ?? book)
     }
 
     func refresh(_ book: MeterBook) {
+        latestBook = book
         let prior = refreshTask
         prior?.cancel()
         refreshTask = Task { [weak self] in
@@ -113,7 +117,8 @@ final class ReminderManager: ObservableObject {
         do {
             try await center.add(UNNotificationRequest(identifier: "power.test", content: c,
                                                         trigger: UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false)))
-        } catch { scheduleError = error.localizedDescription }
+            Diagnostics.shared.note("notice.testQueued")
+        } catch { Diagnostics.shared.note("notice.testError",nil,(error as NSError).code); scheduleError = error.localizedDescription }
     }
 
     private func content(floor: MeterFloor, name: String, title: String, body: String, paidAction: Bool) -> UNMutableNotificationContent {
@@ -164,9 +169,10 @@ final class ReminderManager: ObservableObject {
         guard !Task.isCancelled else { return }
         let managed = old.filter { $0.identifier.hasPrefix("power.") && $0.identifier != "power.test" }
         let enabled = book.settings.notificationEnabled && [.authorized,.provisional,.ephemeral].contains(status)
-        let capacity = max(0, 64 - (old.count - managed.count))
+        let capacity = max(0, 64 - max(1,old.count - managed.count))
         let plan = enabled ? PowerNotice.plan(book:book, now:Date()) : []
         let notices = PowerNotice.scheduled(plan,limit:capacity)
+        Diagnostics.shared.note(enabled ? "notice.planned" : "notice.disabled",nil,notices.count)
         let desired = Set(notices.map(\.id))
         let obsolete = managed.filter { !desired.contains($0.identifier) }.map(\.identifier)
         if !obsolete.isEmpty { center.removePendingNotificationRequests(withIdentifiers: obsolete) }
@@ -178,7 +184,7 @@ final class ReminderManager: ObservableObject {
             return !enabled || book.pendingReadingAfterPayment(floor)
                 || (c.userInfo["readingID"] as? String) != book.alertSource(floor)
                 || (c.userInfo["meterName"] as? String) != book.settings.name(floor)
-                || (c.categoryIdentifier == "POWER_ALERT" && !notices.contains { $0.floor == floor && $0.allowsPayment && $0.repeats })
+                || (c.categoryIdentifier == "POWER_ALERT" && !notices.contains { $0.floor == floor && ($0.kind == .warning || $0.kind == .urgent) })
         }.map { $0.request.identifier }
         if !dismissed.isEmpty { center.removeDeliveredNotifications(withIdentifiers:dismissed) }
         scheduleError = nil
@@ -188,12 +194,27 @@ final class ReminderManager: ObservableObject {
         if notices.count < plan.count {
             scheduleError = "已优先安排各表近期预警。多表共享预排额度，请在收到提醒后打开 App 续排。"
         }
+        let sources = Dictionary(uniqueKeysWithValues:book.floors.map { ($0,book.alertSource($0)) })
         for item in notices {
             guard !Task.isCancelled else { return }
-            let source = book.alertSource(item.floor)
+            let source = sources[item.floor] ?? ""
             let name = book.settings.name(item.floor)
             let prefix = "power.\(item.floor.rawValue)."
+            let stampKey = prefix + "lastWarning"
+            if item.key == "warningNow" && UserDefaults.standard.string(forKey:stampKey) == source &&
+                Date().timeIntervalSince1970 - UserDefaults.standard.double(forKey:stampKey+".date") < 86400 {
+                continue
+            }
             if item.key == "urgentNow" || item.key == "warningNow" {
+                let recent = stale.contains { shown in
+                    let id = shown.request.identifier
+                    let matched = item.kind == .urgent
+                        ? id.hasPrefix(prefix+"futureUrgent.") || id == prefix+"urgentHourly"
+                        : id.hasPrefix(prefix+"warningDay.") || id == prefix+"forecastWarning" || id == prefix+"warning"
+                    return matched && (shown.request.content.userInfo["readingID"] as? String) == source
+                        && Date().timeIntervalSince(shown.date) < (item.kind == .urgent ? 3500 : 86000)
+                }
+                if recent { continue }
                 let ongoing = prefix + (item.key == "urgentNow" ? "urgentHourly" : "warning")
                 if let previous = existing[ongoing], previous.trigger?.repeats == true,
                    (previous.content.userInfo["readingID"] as? String) == source, (previous.content.userInfo["meterName"] as? String) == name { continue }
@@ -201,13 +222,20 @@ final class ReminderManager: ObservableObject {
             if let previous = existing[item.id],
                previous.trigger?.repeats == item.repeats,
                (previous.content.userInfo["readingID"] as? String) == source, (previous.content.userInfo["meterName"] as? String) == name {
-                if item.repeats { continue }
+                if item.repeats, let trigger = previous.trigger as? UNTimeIntervalNotificationTrigger,
+                   abs(trigger.timeInterval - item.delay) < 0.5 { continue }
                 if let oldTrigger = previous.trigger as? UNTimeIntervalNotificationTrigger,
                    let when = oldTrigger.nextTriggerDate(), abs(when.timeIntervalSinceNow - item.delay) < 10 { continue }
             }
             // Identical request IDs update in place, leaving other floors' timers intact.
-            do { try await center.add(request(for:item,source:source,name:name)) }
-            catch { scheduleError = error.localizedDescription }
+            do {
+                try await center.add(request(for:item,source:source,name:name))
+                if item.key == "warningNow" {
+                    UserDefaults.standard.set(source,forKey:stampKey)
+                    UserDefaults.standard.set(Date().timeIntervalSince1970,forKey:stampKey+".date")
+                }
+            }
+            catch { Diagnostics.shared.note("notice.scheduleFailed",item.floor,(error as NSError).code); scheduleError = error.localizedDescription }
         }
     }
 }

@@ -6,6 +6,9 @@ struct RechargeForm: View {
     @Environment(\.dismiss) private var dismiss
     let floor: MeterFloor
     let previous: Recharge?
+    @State private var entryID = UUID()
+    @State private var confirmRemoval = false
+    @State private var committed = false
     @State private var date: Date
     @State private var amount: String
     @State private var added = ""
@@ -22,11 +25,15 @@ struct RechargeForm: View {
         _note = State(initialValue:completing?.note ?? "")
         _date = State(initialValue:completing?.date ?? Date())
     }
-    private var price: Double { store.book.settings.price(floor) }
+    private var price: Double { previous?.markerPrice ?? store.book.settings.price(floor) }
+    private var laterPayment: Recharge? {
+        previous.flatMap { store.book.possibleDuplicate($0) }
+    }
     private var charge: Recharge {
-        var item = Recharge.payment(floor:floor,date:date,amount:AmountParser.value(amount),
+        var item = Recharge.payment(floor:floor,date:date,amount:AmountParser.money(amount),
                                     actual:AmountParser.value(added),price:price,note:note)
-        if let previous { item.id = previous.id }
+        item.id = previous?.id ?? entryID
+        if item.isBlankMarker && price > 0 { item.markerPrice = price }
         return item
     }
     private var measured: Double? { AmountParser.value(balance) }
@@ -35,14 +42,16 @@ struct RechargeForm: View {
         return MeterMath.forecast(book:copy,floor:floor,now:date)
     }
     private var valid: Bool {
-        if !amount.isEmpty && (AmountParser.value(amount) ?? 0) <= 0 { return false }
+        if !amount.isEmpty && (AmountParser.money(amount) ?? 0) <= 0 { return false }
         if !added.isEmpty && (AmountParser.value(added) ?? 0) <= 0 { return false }
         if !balance.isEmpty && measured == nil { return false }
         if !amount.isEmpty && charge.addedKWh == nil && measured == nil { return false }
         return previous == nil || charge.addedKWh != nil || measured != nil
     }
     private func save() {
-        if store.saveRecharge(charge,afterBalance:measured) {
+        guard !committed, valid else { return }
+        if store.saveRecharge(charge,afterBalance:measured,completing:previous) {
+            committed = true
             reminders.dismissDeliveredFloor(floor)
             dismiss()
         }
@@ -52,7 +61,7 @@ struct RechargeForm: View {
         Form {
             Section {
                 LabeledContent("电表",value:store.book.settings.name(floor))
-                LabeledContent("本表电价",value:"\(price.priceText) 元/度")
+                LabeledContent(previous?.markerPrice == nil ? "本表电价" : "交费时电价",value:"\(price.priceText) 元/度")
                 HStack {
                     Text("实付金额")
                     TextField("输入金额",text:$amount).keyboardType(.decimalPad)
@@ -60,7 +69,21 @@ struct RechargeForm: View {
                         .monospacedDigit().focused($focused)
                     Text("元").foregroundStyle(.secondary)
                 }
+                if !amount.isEmpty {
+                    if let parsed = AmountParser.money(amount), parsed > 0 {
+                        Text("记为 \(parsed.moneyText)").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("请核对金额，最多两位小数。").font(.caption).foregroundStyle(.red)
+                    }
+                }
                 if price <= 0 { Text("请先在设置里填写本表电价，或手动输入实际到账度数。").foregroundStyle(.orange) }
+            }
+            if let later = laterPayment {
+                Section {
+                    Text("这次标记之后还有一笔交费，\(later.date.meterDateText) 已记入 \(later.addedKWh?.kwhText ?? "—") 度。如果是同一次交费，请只移除空标记，避免重复计算。")
+                        .font(.callout)
+                    Button("同一笔，移除空标记", role:.destructive) { confirmRemoval = true }
+                } header: { Text("请核对是否重复") }
             }
             if valid && (charge.addedKWh != nil || measured != nil) { estimate }
             Section {
@@ -87,7 +110,7 @@ struct RechargeForm: View {
                 } label: {
                     Label(previous == nil ? "确认已交费" : "补全这笔交费",systemImage:"checkmark.circle.fill")
                         .frame(maxWidth:.infinity).padding(.vertical,4)
-                }.buttonStyle(.borderedProminent).tint(PowerTheme.mint).disabled(!valid)
+                }.buttonStyle(.borderedProminent).tint(PowerTheme.mint).disabled(!valid || committed)
             }
         }
         .navigationTitle(previous == nil ? "已交费" : "补填交费金额")
@@ -96,6 +119,13 @@ struct RechargeForm: View {
             ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
             ToolbarItemGroup(placement:.keyboard) { Spacer(); Button("完成") { focused = false } }
         }
+        .alert("只移除这笔空标记？",isPresented:$confirmRemoval) {
+            Button("移除空标记",role:.destructive) {
+                guard let previous, laterPayment != nil, !committed else { return }
+                if store.deleteRecharge(previous.id) { committed = true; dismiss() }
+            }
+            Button("取消",role:.cancel) {}
+        } message: { Text("保留已填金额的交费和所有读数。") }
         .alert("只标记已交费？",isPresented:$acknowledge) {
             Button("仅标记") { save() }
             Button("继续填写",role:.cancel) {}

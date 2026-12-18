@@ -67,6 +67,7 @@ struct SettingsView: View {
                 Stepper("营业结束：\(String(format: "%02d:00", draft.closeHour))", value: $draft.closeHour, in: 0...23)
                 LabeledContent("经营时区", value: "北京时间")
             }
+            DiagnosticsSection()
             Section("数据备份") {
                 Button {
                     backup = MeterBackup(book: store.book)
@@ -79,7 +80,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                LabeledContent("版本", value: "1.1.1")
+                LabeledContent("版本", value: Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "1.1.2")
                 Text("预测来源是你确认过的读数与充值记录，不是电表的联网实时数据。")
                     .font(.caption).foregroundStyle(.secondary)
             }

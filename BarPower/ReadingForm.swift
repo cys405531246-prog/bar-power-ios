@@ -9,6 +9,7 @@ struct ReadingForm: View {
     @State private var session: EntrySession<UIImage>
     @State private var cameraFloor: MeterFloor?
     @State private var confirmBatch = false
+    @State private var committed = false
     @State private var message: String?
     @FocusState private var focused: Bool
     private let original: MeterReading?
@@ -60,7 +61,7 @@ struct ReadingForm: View {
                     focused = false
                     if pending.count > 1 || pending.first != floor { confirmBatch = true }
                     else { save() }
-                }.disabled(ready == nil)
+                }.disabled(ready == nil || committed)
             }
             ToolbarItemGroup(placement:.keyboard) { Spacer(); Button("完成") { focused = false } }
         }
@@ -71,6 +72,7 @@ struct ReadingForm: View {
         .fullScreenCover(item:$cameraFloor) { target in
             CameraCapture(onPhoto:{ photo in
                 cameraFloor = nil
+                Diagnostics.shared.note("camera.received",target)
                 let token = session.begin(target,at:original == nil ? Date() : nil)
                 scan(photo,for:target,token:token)
             },onCancel:{ cameraFloor = nil }).ignoresSafeArea()
@@ -85,24 +87,25 @@ struct ReadingForm: View {
     }
 
     private func save() {
-        guard let values = ready else { return }
+        guard !committed, let values = ready else { return }
         let ok: Bool
         if let original,let row = values.first {
             ok = store.updateReading(original.id,floor:row.floor,balance:row.balance,date:row.date,source:row.source)
         } else { ok = store.addReadings(values) }
-        if ok { dismiss() } else { message = store.errorMessage }
+        if ok { committed = true; dismiss() } else { message = store.errorMessage }
     }
 
     // Capture the ID as a value before the picker starts loading an iCloud item.
     private func selection(for target: MeterFloor) -> Binding<PhotosPickerItem?> {
         Binding(get:{ nil },set:{ item in
             guard let item else { return }
+            Diagnostics.shared.note("photo.selected",target)
             focused = false
             let token = session.begin(target,at:original == nil ? Date() : nil)
             Task { @MainActor in
                 if let data = try? await item.loadTransferable(type:Data.self), let photo = UIImage(data:data) {
                     scan(photo,for:target,token:token)
-                } else { session.finish(target,token:token,values:[]) }
+                } else { Diagnostics.shared.note("photo.loadFailed",target); session.finish(target,token:token,values:[]) }
             }
         })
     }
@@ -110,6 +113,8 @@ struct ReadingForm: View {
         guard session.attach(photo,to:target,token:token) else { return }
         Task { @MainActor in
             let values = await MeterOCR.recognize(photo)
+            let tag = session[target].token != token ? "ocr.superseded" : (values.isEmpty ? "ocr.empty" : (values.first?.score == 2 ? "ocr.led" : "ocr.vision"))
+            Diagnostics.shared.note(tag,target,values.count)
             session.finish(target,token:token,values:values.map(\.text))
         }
     }
@@ -170,6 +175,9 @@ struct ReadingForm: View {
             }
             DatePicker("抄表时间",selection:Binding(get:{ session[id].date },set:{ session[id].date = $0 }),
                        in:...Date(),displayedComponents:[.date,.hourAndMinute]).id(id)
+            if !draft.value.isEmpty && draft.parsed == nil {
+                Text("数字格式有误，请核对逗号和小数点。").font(.caption).foregroundStyle(.red)
+            }
             if let previous = store.book.lastReading(id), let value = draft.parsed,
                value > previous.balance, draft.date > previous.date, store.book.unmeasuredPayments(id).isEmpty {
                 Text("比上次读数高，若已交费请记得补录金额。").font(.caption).foregroundStyle(PowerTheme.warning)

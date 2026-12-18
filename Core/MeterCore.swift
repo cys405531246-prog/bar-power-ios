@@ -60,6 +60,14 @@ struct Recharge: Codable, Identifiable, Equatable {
     var note: String = ""
     // Snapshot the price only for amount-derived credit. Manual kWh always wins.
     var conversionPrice: Double? = nil
+    var markerPrice: Double? = nil
+
+    var isBlankMarker: Bool { amount == nil && addedKWh == nil }
+    // A manual/photo measurement at the same instant is pre-payment. An
+    // explicit post-payment balance already includes that credit.
+    func follows(_ reading: MeterReading) -> Bool {
+        date > reading.date || (date == reading.date && reading.source != .recharge)
+    }
 
     static func payment(floor: MeterFloor, date: Date, amount: Double?, actual: Double?,
                         price: Double, note: String = "") -> Self {
@@ -118,7 +126,13 @@ struct MeterBook: Codable, Equatable {
     var settings = MeterSettings()
 
     func reads(_ floor: MeterFloor) -> [MeterReading] {
-        readings.filter { $0.floor == floor }.sorted { $0.date < $1.date }
+        // At identical timestamps there is only one useful balance. Prefer
+        // an explicitly confirmed post-credit reading over the pre-credit one.
+        var perDate: [Date:MeterReading] = [:]
+        for r in readings where r.floor == floor {
+            if perDate[r.date]?.source != .recharge || r.source == .recharge { perDate[r.date] = r }
+        }
+        return perDate.values.sorted { $0.date < $1.date }
     }
     func topUps(_ floor: MeterFloor) -> [Recharge] {
         recharges.filter { $0.floor == floor }.sorted { $0.date < $1.date }
@@ -129,21 +143,59 @@ struct MeterBook: Codable, Equatable {
     var floors: [MeterFloor] { settings.floors }
     func unmeasuredPayments(_ floor: MeterFloor) -> [Recharge] {
         guard let last = lastReading(floor) else { return topUps(floor) }
-        return topUps(floor).filter { $0.date > last.date }
+        return topUps(floor).filter { $0.follows(last) }
     }
     func pendingReadingAfterPayment(_ floor: MeterFloor) -> Bool {
         let charges = unmeasuredPayments(floor)
         return !charges.isEmpty && (lastReading(floor) == nil || charges.contains { $0.addedKWh == nil })
     }
-    func alertSource(_ floor: MeterFloor) -> String {
-        unmeasuredPayments(floor).last?.id.uuidString ?? lastReading(floor)?.id.uuidString ?? ""
+    func incompletePayment(_ floor: MeterFloor) -> Recharge? {
+        unmeasuredPayments(floor).last { $0.addedKWh == nil }
     }
+
+    func possibleDuplicate(_ marker: Recharge) -> Recharge? {
+        guard marker.isBlankMarker, unmeasuredPayments(marker.floor).contains(marker) else { return nil }
+        return unmeasuredPayments(marker.floor).last { $0.date >= marker.date && $0.addedKWh != nil }
+    }
+
+    func alertSource(_ floor: MeterFloor) -> String {
+        // An edit keeps the UUID. Include the revision of the actual values
+        // so an earlier notification cannot silence a later alert.
+        var pieces: [String] = []
+        if let r = lastReading(floor) {
+            pieces.append(r.id.uuidString)
+            pieces.append(String(r.date.timeIntervalSinceReferenceDate.bitPattern))
+            pieces.append(String(r.balance.bitPattern))
+        }
+        for c in unmeasuredPayments(floor) {
+            pieces.append(c.id.uuidString)
+            pieces.append(String(c.date.timeIntervalSinceReferenceDate.bitPattern))
+            pieces.append(String((c.addedKWh ?? -1).bitPattern))
+        }
+        return pieces.joined(separator:"/")
+    }
+
+    func canAcknowledge(_ floor: MeterFloor, source: String?, now: Date) -> Bool {
+        guard settings.notificationEnabled, floors.contains(floor), lastReading(floor) != nil,
+              source == alertSource(floor) else { return false }
+        let level = MeterMath.forecast(book:self,floor:floor,now:now).level
+        return level == .warning || level == .urgent
+    }
+
+    // Explicitly completing a marker preserves its ID and payment time.
+    // A fresh payment with a different ID is never silently merged.
     func recording(_ charge: Recharge, measuredBalance: Double? = nil) -> Self {
         var copy = self
         copy.recharges.removeAll { $0.id == charge.id }
         copy.recharges.append(charge)
         if let b = measuredBalance {
-            copy.readings.append(MeterReading(floor:charge.floor,date:charge.date,balance:b,source:.recharge))
+            if let i = copy.readings.lastIndex(where: {
+                $0.floor == charge.floor && $0.source == .recharge && $0.date == charge.date
+            }) {
+                copy.readings[i].balance = b
+            } else {
+                copy.readings.append(MeterReading(floor:charge.floor,date:charge.date,balance:b,source:.recharge))
+            }
         }
         return copy
     }
@@ -168,7 +220,7 @@ struct MeterBook: Codable, Equatable {
               Set(profiles.map { $0.name.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() }).count == profiles.count,
               profiles.allSatisfy({ !$0.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && $0.price.isFinite && $0.price >= 0 }),
               readings.allSatisfy({ allowed.contains($0.floor) }),
-              recharges.allSatisfy({ allowed.contains($0.floor) && ($0.conversionPrice.map { $0.isFinite && $0 > 0 } ?? true) }) else { return false }
+              recharges.allSatisfy({ allowed.contains($0.floor) && ($0.conversionPrice.map { $0.isFinite && $0 > 0 } ?? true) && ($0.markerPrice.map { $0.isFinite && $0 > 0 } ?? true) }) else { return false }
         return readings.allSatisfy { $0.balance.isFinite && $0.balance >= 0 && $0.balance <= 1_000_000 } &&
             recharges.allSatisfy {
                 ($0.amount.map { $0.isFinite && $0 >= 0 } ?? true) &&
@@ -287,7 +339,7 @@ enum MeterMath {
         return zip(readings, readings.dropFirst()).compactMap { start, end in
             let hours = end.date.timeIntervalSince(start.date) / 3600
             guard hours >= 1.0 / 60.0 else { return nil }
-            let paid = topUps.filter { $0.date > start.date && $0.date <= end.date }
+            let paid = topUps.filter { $0.follows(start) && !$0.follows(end) }
             // Never infer energy across a recharge of unknown quantity.
             guard paid.allSatisfy({ $0.addedKWh != nil }) else { return nil }
             let added = paid.compactMap(\.addedKWh).reduce(0, +)
@@ -402,13 +454,46 @@ enum MeterMath {
 
 enum AmountParser {
     static func value(_ input: String) -> Double? {
-        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "，", with: ".")
-            .replacingOccurrences(of: "。", with: ".")
-            .replacingOccurrences(of: ",", with: ".")
-        guard !s.isEmpty, s.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }),
-              let v = Double(s), v.isFinite, v >= 0, v <= 1_000_000 else { return nil }
-        return v
+        parse(input, monetary:false, unitPrice:false)
+    }
+    static func money(_ input: String) -> Double? {
+        parse(input, monetary:true, unitPrice:false)
+    }
+    static func price(_ input: String) -> Double? {
+        parse(input, monetary:false, unitPrice:true)
+    }
+    private static func parse(_ input: String, monetary: Bool, unitPrice: Bool) -> Double? {
+        var s = input.trimmingCharacters(in:.whitespacesAndNewlines)
+            .replacingOccurrences(of:"，",with:",")
+            .replacingOccurrences(of:"。",with:".")
+            .replacingOccurrences(of:"．",with:".")
+        if monetary {
+            if s.first == "¥" || s.first == "￥" { s.removeFirst() }
+            if s.last == "元" { s.removeLast() }
+            s = s.trimmingCharacters(in:.whitespaces)
+        }
+        guard !s.isEmpty, s.count <= 40,
+              s.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 || $0 == 44 }) else { return nil }
+        let parts = s.components(separatedBy:".")
+        guard parts.count <= 2 else { return nil }
+        if s.contains(",") {
+            let groups = parts[0].components(separatedBy:",")
+            let grouped = !unitPrice && groups.count >= 2 && (1...3).contains(groups[0].count)
+                && groups[0].first != "0" && groups.dropFirst().allSatisfy { $0.count == 3 }
+            if grouped {
+                guard parts.count == 1 || !parts[1].contains(",") else { return nil }
+                s = s.replacingOccurrences(of:",",with:"")
+            } else {
+                // A single comma may be a decimal separator. Never reinterpret
+                // broken thousands groups or ambiguous pasted prices silently.
+                guard parts.count == 1, groups.count == 2, !groups[0].isEmpty,
+                      !groups[1].isEmpty, groups[1].count <= 2 || groups[0] == "0" else { return nil }
+                s = groups.joined(separator:".")
+            }
+        }
+        if monetary, let dot = s.firstIndex(of:"."), s[s.index(after:dot)...].count > 2 { return nil }
+        guard let value = Double(s), value.isFinite, value >= 0, value <= 1_000_000 else { return nil }
+        return value
     }
 }
 
@@ -451,12 +536,23 @@ struct PowerNotice: Equatable {
                 continue
             }
             let urgent = MeterMath.hoursUntilThreshold(forecast: f, kWh: s.urgentKWh, days: s.urgentDays)
-            if f.level == .warning {
+            let warning = MeterMath.hoursUntilThreshold(forecast:f,kWh:s.warningKWh,days:s.warningDays)
+            let untilUrgent = (urgent ?? .infinity) * 3600
+            let warningDelay = f.level == .warning ? 0.0 : (warning ?? .infinity) * 3600
+            if f.level == .warning && urgent == nil {
                 put("warningNow", .warning, 2)
-                put("warning", .warning, 86400, repeatEvery: true)
-            } else if let warning = MeterMath.hoursUntilThreshold(forecast: f, kWh: s.warningKWh, days: s.warningDays),
-                      warning + 0.05 < (urgent ?? .infinity) {
-                put("forecastWarning", .futureWarning, warning * 3600)
+                put("warning", .warning, 86400, repeatEvery:true)
+            } else if warningDelay + 60 < untilUrgent {
+                // No repeating daily task that can outlive its escalation date.
+                if f.level == .warning { put("warningNow",.warning,2) }
+                else { put("forecastWarning",.futureWarning,warningDelay) }
+                let anchor = book.unmeasuredPayments(floor).last?.date ?? reading.date
+                let nextDaily = f.level == .warning ? nextDue(since:anchor,period:86400) : warningDelay + 86400
+                for day in 0..<7 {
+                    let delay = nextDaily + Double(day) * 86400
+                    guard delay + 60 < untilUrgent else { break }
+                    if delay > 3600 { put("warningDay.\(day)",.futureWarning,delay) }
+                }
             }
             if let hours = urgent {
                 for index in 0..<28 {
@@ -466,8 +562,17 @@ struct PowerNotice: Equatable {
             let period = s.staleHours * 3600
             let next = nextDue(since: reading.date, period: period)
             let skipRoutine = s.quietWhenForecasting == true && f.rate != nil && f.rate?.tentative == false
-            if !skipRoutine && next + 3600 < (urgent ?? .infinity) * 3600 {
-                put("stale", .update, next)
+            if !skipRoutine && (f.level == .normal || f.level == .unknown) {
+                let limit = min(warningDelay,untilUrgent)
+                if f.rate == nil && abs(next-period) < 60 {
+                    put("stale",.update,period,repeatEvery:true)
+                } else {
+                    for n in 0..<4 {
+                        let delay = next + Double(n)*period
+                        if delay + 3600 >= limit { break }
+                        put(n == 0 ? "stale" : "stale.\(n)",.update,delay)
+                    }
+                }
             }
         }
         return result.sorted { $0.delay == $1.delay ? $0.id < $1.id : $0.delay < $1.delay }
@@ -532,12 +637,14 @@ extension PowerNotice {
         if plan.count <= capacity { return plan }
         func rank(_ item: PowerNotice) -> Int {
             if item.repeats && item.kind == .urgent { return 0 }
-            if item.repeats { return 1 }
+            if item.repeats && item.kind == .warning { return 1 }
             if item.kind == .urgent || item.kind == .warning { return 2 }
             if item.kind == .futureUrgent && item.key != "futureUrgent.0" {
                 return 10 + (Int(item.key.split(separator:".").last.map(String.init) ?? "") ?? 28)
             }
             if item.kind == .futureUrgent { return 3 }
+            if item.key.hasPrefix("stale.") { return 45 }
+            if item.key.hasPrefix("warningDay.") { return 43 }
             if item.kind == .futureWarning { return 4 }
             return 5
         }
@@ -547,5 +654,129 @@ extension PowerNotice {
             if $0.delay == $1.delay { return $0.id < $1.id }
             return $0.delay < $1.delay
         }.prefix(capacity))
+    }
+}
+
+// Diagnostics deliberately use a whitelist of fields, not a redacted backup.
+// Notes, image data, raw OCR text, file paths and meter IDs never enter the export.
+struct DiagnosticEvent: Codable {
+    let time: Date
+    let code: String
+    let meter: MeterFloor?
+    let count: Int?
+}
+
+struct DiagnosticTrail: Codable {
+    private(set) var events: [DiagnosticEvent] = []
+    static let limit = 240
+    mutating func record(_ code: String, meter: MeterFloor? = nil, count: Int? = nil, at time: Date = Date()) {
+        events.append(.init(time:time,code:code,meter:meter,count:count))
+        if events.count > Self.limit { events.removeFirst(events.count - Self.limit) }
+    }
+}
+
+struct DiagnosticReport: Encodable {
+    struct Event: Encodable {
+        let time: Date
+        let code: String
+        let meter: String?
+        let count: Int?
+    }
+    struct Reading: Encodable {
+        let meter: String
+        let time: Date
+        let balance: Double
+        let source: String
+    }
+    struct Credit: Encodable {
+        let meter: String
+        let time: Date
+        let amount: Double?
+        let added: Double?
+        let price: Double?
+        let blank: Bool
+    }
+    struct Status: Encodable {
+        let meter: String
+        let level: String
+        let readings: Int
+        let payments: Int
+        let intervals: Int
+        let sampleHours: Double?
+        let awaitingPaymentInfo: Bool
+        let possibleDuplicate: Bool
+        let stale: Bool
+        let price: Double?
+        let estimatedBalance: Double?
+        let daily: Double?
+    }
+    struct Notice: Encodable {
+        let meter: String
+        let kind: String
+        let date: Date?
+        let recurring: Bool
+    }
+    struct Ledger: Encodable {
+        let readings: [Reading]
+        let payments: [Credit]
+    }
+
+    let schema = "BarPower-Diagnostics-1"
+    let generatedAt: Date
+    let metadata: [String:String]
+    let meters: [Status]
+    let events: [Event]
+    let ledger: Ledger?
+    let plan: [Notice]
+    var pending: [Notice] = []
+    var delivered: [Notice] = []
+
+    static func alias(_ floor: MeterFloor?, in book: MeterBook) -> String? {
+        guard let floor else { return nil }
+        guard let i = book.floors.firstIndex(of:floor) else { return "removed" }
+        return "meter-\(i+1)"
+    }
+    init(book: MeterBook, trail: DiagnosticTrail, metadata: [String:String],
+         details: Bool, now: Date = Date()) {
+        generatedAt = now
+        let s = book.settings
+        let settings = ["enabled":String(s.notificationEnabled),
+                        "normalKWh":String(s.warningKWh), "normalDays":String(s.warningDays),
+                        "urgentKWh":String(s.urgentKWh),"urgentDays":String(s.urgentDays),
+                        "staleHours":String(s.staleHours),"quiet":String(s.quietWhenForecasting ?? false),
+                        "openHour":String(s.openHour),"closeHour":String(s.closeHour),
+                        "timeZone":s.timeZoneIdentifier,"includesLedger":String(details)]
+        self.metadata = metadata.merging(settings) { _,new in new }
+        func alias(_ f: MeterFloor) -> String { DiagnosticReport.alias(f,in:book) ?? "unknown" }
+        events = trail.events.map { Event(time:$0.time,code:$0.code,
+                                           meter:DiagnosticReport.alias($0.meter,in:book),count:$0.count) }
+        meters = book.floors.map { id in
+            let f = MeterMath.forecast(book:book,floor:id,now:now)
+            let marker = book.incompletePayment(id)
+            let duplicate = marker.flatMap { book.possibleDuplicate($0) } != nil
+            return Status(meter:alias(id),level:f.level.rawValue,readings:book.reads(id).count,
+                          payments:book.topUps(id).count,intervals:f.rate?.sampleCount ?? 0,
+                          sampleHours:f.rate?.sampleHours,awaitingPaymentInfo:marker != nil,
+                          possibleDuplicate:duplicate,stale:(f.ageHours ?? 0) >= s.staleHours,
+                          price:details ? s.price(id) : nil,
+                          estimatedBalance:details ? f.estimatedBalance : nil,
+                          daily:details ? f.rate?.daily : nil)
+        }
+        let notices = PowerNotice.scheduled(PowerNotice.plan(book:book,now:now),limit:63)
+        plan = notices.map { Notice(meter:alias($0.floor),kind:$0.key,
+                                    date:now.addingTimeInterval($0.delay),recurring:$0.repeats) }
+        if details {
+            ledger = Ledger(readings:book.readings.map { Reading(meter:alias($0.floor),time:$0.date,
+                              balance:$0.balance,source:$0.source.rawValue) },
+                            payments:book.recharges.map { Credit(meter:alias($0.floor),time:$0.date,
+                              amount:$0.amount,added:$0.addedKWh,price:$0.conversionPrice ?? $0.markerPrice,
+                              blank:$0.isBlankMarker) })
+        } else { ledger = nil }
+    }
+    func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
+        return try encoder.encode(self)
     }
 }

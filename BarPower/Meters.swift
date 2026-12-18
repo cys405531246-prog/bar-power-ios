@@ -42,7 +42,7 @@ struct MeterEditor: View {
     private var duplicate: Bool {
         store.book.settings.profiles.contains { $0.id != original?.id && $0.name.lowercased() == clean.lowercased() }
     }
-    private var rate: Double? { AmountParser.value(price) }
+    private var rate: Double? { AmountParser.price(price) }
     var body: some View {
         Form {
             Section {
@@ -54,7 +54,7 @@ struct MeterEditor: View {
                 }
                 if duplicate { Text("已有同名电表，请换个名字。").foregroundStyle(.red) }
                 if clean.count > 32 { Text("名称不能超过 32 个字。").foregroundStyle(.red) }
-                if !price.isEmpty && (rate ?? 0) <= 0 { Text("单价需要大于零。").foregroundStyle(.red) }
+                if !price.isEmpty && (rate ?? 0) <= 0 { Text("请输入正数单价，小数请用点号。").foregroundStyle(.red) }
             } footer: {
                 Text("通知会显示这个名字。输入交费金额后，按此单价折算度数。改名保留所有记录，调价只影响之后的交费换算。")
             }

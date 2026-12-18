@@ -32,7 +32,10 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             NavigationStack {
-                DashboardView(onAdd:{ sheet = .addMeter },onEditMeter:{ sheet = .editMeter($0) },onRead: { sheet = .reading($0) }, onPaid: { sheet = .recharge($0) })
+                DashboardView(onAdd:{ sheet = .addMeter },onEditMeter:{ sheet = .editMeter($0) },onRead: { sheet = .reading($0) }, onPaid: { id in
+                    if let marker = store.book.incompletePayment(id) { sheet = .complete(marker) }
+                    else { sheet = .recharge(id) }
+                })
             }
             .tabItem { Label("总览", systemImage: "bolt.circle") }.tag(0)
             NavigationStack { UsageView() }.tabItem { Label("用电", systemImage: "chart.bar.xaxis") }.tag(1)
@@ -63,12 +66,16 @@ struct RootView: View {
             case .paid:
                 // Ignore taps on an old alert after an intervening payment
                 // or a newer reading, without silencing the other meter.
-                guard !store.book.pendingReadingAfterPayment(action.floor),
-                      store.book.lastReading(action.floor) != nil,
-                      action.readingID == store.book.alertSource(action.floor) else {
+                let now = Date()
+                guard store.book.canAcknowledge(action.floor,source:action.readingID,now:now) else {
+                    Diagnostics.shared.note("notice.outdated",action.floor)
+                    reminders.refresh(store.book)
                     return
                 }
-                if store.saveRecharge(.init(floor:action.floor,date:Date(),amount:nil,addedKWh:nil,note:"通知中标记已交费")) {
+                let price = store.book.settings.price(action.floor)
+                let marker = Recharge(floor:action.floor,date:now,amount:nil,addedKWh:nil,
+                                      note:"通知中标记已交费",markerPrice:price > 0 ? price : nil)
+                if store.saveRecharge(marker) {
                     reminders.dismissDeliveredFloor(action.floor)
                     paidFloor = action.floor
                 }
@@ -87,7 +94,7 @@ struct RootView: View {
         ), presenting: paidFloor) { floor in
             Button("输入交费金额") {
                 paidFloor = nil
-                if let charge = store.book.lastRecharge(floor) { sheet = .complete(charge) }
+                if let charge = store.book.incompletePayment(floor) { sheet = .complete(charge) }
             }
             Button("更新剩余电量") { paidFloor = nil; sheet = .reading(floor) }
             Button("稍后填写", role: .cancel) { paidFloor = nil }
@@ -138,7 +145,7 @@ struct DashboardView: View {
                     }
                     LazyVGrid(columns: columns(available:viewport.size.width), spacing: 14) {
                         ForEach(forecasts, id: \.floor) { forecast in
-                            MeterCard(forecast: forecast, settings: store.book.settings,
+                            MeterCard(forecast: forecast, settings: store.book.settings, needsAmount:store.book.incompletePayment(forecast.floor) != nil,
                                       onEdit: { if let profile = store.book.settings.profile(forecast.floor) { onEditMeter(profile) } },
                                       onRead: { onRead(forecast.floor) }, onPaid: { onPaid(forecast.floor) })
                         }
@@ -204,6 +211,7 @@ struct DashboardView: View {
 struct MeterCard: View {
     let forecast: MeterForecast
     let settings: MeterSettings
+    let needsAmount: Bool
     let onEdit: () -> Void
     let onRead: () -> Void
     let onPaid: () -> Void
@@ -236,7 +244,7 @@ struct MeterCard: View {
                         Text("\(settings.price(forecast.floor).priceText) 元/度").font(.caption).foregroundStyle(.secondary)
                     }
                     if forecast.pendingAfterPayment {
-                        Text(forecast.reading == nil ? "交费已记录，请录入首次实测余量" : "请在记录中补全交费金额，或重新抄表").foregroundStyle(.secondary).font(.caption)
+                        Text(forecast.reading == nil ? "交费已记录，请录入首次实测余量" : "点下方补填金额，或重新抄表").foregroundStyle(.secondary).font(.caption)
                     } else if forecast.unadjustedTotal != nil {
                         Text("上次实测加充值，未扣期间用电。请补抄一次校准。").foregroundStyle(PowerTheme.warning).font(.caption)
                     } else if let read = forecast.reading {
@@ -280,7 +288,7 @@ struct MeterCard: View {
                     }
                     .buttonStyle(.borderedProminent).tint(PowerTheme.mint)
                     Button(action: onPaid) {
-                        Label("已交费", systemImage: "checkmark.circle")
+                        Label(needsAmount ? "补填金额" : "已交费", systemImage: "checkmark.circle")
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1).minimumScaleFactor(0.72).frame(maxWidth: .infinity).padding(.vertical, 7)
                     }

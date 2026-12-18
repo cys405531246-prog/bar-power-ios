@@ -16,11 +16,15 @@ struct BarPowerApp: App {
                 .environmentObject(reminders)
                 .environmentObject(bridge)
                 .task {
+                    Diagnostics.shared.note("app.started")
                     reminders.refresh(store.book)
                 }
                 .onChange(of: store.book) { _, value in reminders.refresh(value) }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { reminders.refresh(store.book) }
+                    if phase == .active {
+                        Diagnostics.shared.note("app.active")
+                        reminders.refresh(store.book)
+                    } else if phase == .background { Diagnostics.shared.note("app.background") }
                 }
                 .alert("电力管家", isPresented: Binding(
                     get: { store.errorMessage != nil },

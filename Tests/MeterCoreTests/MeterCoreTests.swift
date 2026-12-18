@@ -248,3 +248,123 @@ extension MeterCoreTests {
         XCTAssertEqual(short.first?.key,"urgentHourly")
     }
 }
+
+extension MeterCoreTests {
+    func testPastedMoneyAndAmbiguousGroupings() {
+        for str in ["1,000","1，000","￥1,000.00","¥ 1,000 元","1000"] {
+            XCTAssertEqual(AmountParser.money(str),1000)
+        }
+        XCTAssertEqual(AmountParser.value("2,345.67"),2345.67)
+        XCTAssertEqual(AmountParser.money("1,250.05"),1250.05)
+        XCTAssertEqual(AmountParser.price("0,8"),0.8)
+        XCTAssertEqual(AmountParser.price("0.8389"),0.8389)
+        XCTAssertNil(AmountParser.price("1,000"))
+        for str in ["1,2,3","1.000,00","1,000,00","-1,000","1.234","1.1.2","1,20.33","0,000.99"] {
+            XCTAssertNil(AmountParser.money(str))
+        }
+    }
+
+    func testNotificationMarkerCompletedOnceFromDashboard() throws {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t.addingTimeInterval(-86400),balance:168),
+                    .init(floor:.one,date:t,balance:72),.init(floor:.two,date:t,balance:90)]
+        let d=t.addingTimeInterval(3600)
+        let tag=b.alertSource(.one)
+        XCTAssertTrue(b.canAcknowledge(.one,source:tag,now:d))
+        b=b.recording(.init(floor:.one,date:d,amount:nil,addedKWh:nil,markerPrice:0.8))
+        XCTAssertFalse(b.canAcknowledge(.one,source:tag,now:d))
+        let pending=try XCTUnwrap(b.incompletePayment(.one))
+        XCTAssertNil(b.incompletePayment(.two))
+        b=try XCTUnwrap(b.withProfile(.init(id:.one,name:"Primary",price:1.2)))
+        var payment=Recharge.payment(floor:pending.floor,date:pending.date,amount:400,actual:nil,
+                                      price:pending.markerPrice ?? b.settings.price(.one))
+        payment.id=pending.id
+        b=b.recording(payment).recording(payment)
+        XCTAssertEqual(b.recharges.count,1)
+        XCTAssertNil(b.incompletePayment(.one))
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:d).shownBalance,568)
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:d.addingTimeInterval(21600)).shownBalance,544)
+        let q=PowerNotice.plan(book:b,now:d)
+        XCTAssertTrue(q.contains { $0.kind == .futureUrgent && $0.floor == .one })
+        XCTAssertTrue(q.contains { $0.kind == .urgent && $0.repeats && $0.floor == .two })
+        XCTAssertFalse(q.contains { $0.kind == .afterPayment })
+    }
+
+    func testLegacyMarkerAndCashNotMergedWithoutConfirmation() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t,balance:70)]
+        let marker = Recharge(floor:.one,date:t.addingTimeInterval(2),amount:nil,addedKWh:nil)
+        let paid=Recharge.payment(floor:.one,date:t.addingTimeInterval(10),amount:50,actual:nil,price:1)
+        b=b.recording(marker).recording(paid)
+        XCTAssertEqual(b.possibleDuplicate(marker)?.id,paid.id)
+        XCTAssertEqual(b.recharges.count,2)
+        XCTAssertEqual(b.incompletePayment(.one)?.id,marker.id)
+        XCTAssertNil(b.possibleDuplicate(paid))
+        b.recharges.removeAll { $0.id == marker.id }
+        XCTAssertFalse(b.pendingReadingAfterPayment(.one))
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:paid.date).shownBalance,120)
+    }
+
+    func testSameInstantPaymentAndBalanceOrder() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t.addingTimeInterval(-86400),balance:168),
+                    .init(floor:.one,date:t,balance:72,source:.photo)]
+        let charge=Recharge.payment(floor:.one,date:t,amount:400,actual:nil,price:0.8)
+        let cash=b.recording(charge)
+        XCTAssertEqual(MeterMath.forecast(book:cash,floor:.one,now:t).shownBalance,572)
+        XCTAssertEqual(MeterMath.rate(book:cash,floor:.one,now:t)?.daily,96)
+        let actual=cash.recording(charge,measuredBalance:572).recording(charge,measuredBalance:572)
+        XCTAssertEqual(actual.readings.count,3)
+        XCTAssertEqual(MeterMath.forecast(book:actual,floor:.one,now:t).shownBalance,572)
+        XCTAssertEqual(MeterMath.rate(book:actual,floor:.one,now:t)?.daily,96)
+        var following=cash
+        following.readings.append(.init(floor:.one,date:t.addingTimeInterval(86400),balance:476))
+        XCTAssertEqual(MeterMath.intervals(book:following,floor:.one).map(\.used),[96,96])
+    }
+
+    func testEditedReadingInvalidatesExistingAlert() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t,balance:55)]
+        let old=b.alertSource(.one)
+        b.readings[0].balance=87
+        XCTAssertFalse(b.canAcknowledge(.one,source:old,now:t))
+        XCTAssertTrue(b.canAcknowledge(.one,source:b.alertSource(.one),now:t))
+        b.readings[0].balance=890
+        XCTAssertFalse(b.canAcknowledge(.one,source:b.alertSource(.one),now:t))
+    }
+
+    func testNoDailyOverlapAfterEscalation() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t.addingTimeInterval(-86400),balance:250),
+                    .init(floor:.one,date:t,balance:200)]
+        let plan=PowerNotice.plan(book:b,now:t)
+        let daily=plan.filter { $0.kind == .warning || $0.kind == .futureWarning }
+        XCTAssertEqual(daily.count,2)
+        XCTAssertTrue(daily.allSatisfy { !$0.repeats && $0.delay < 48*3600 })
+        XCTAssertEqual(plan.first { $0.kind == .futureUrgent }?.delay,48*3600)
+        XCTAssertFalse(plan.contains { $0.kind == .update })
+    }
+
+    func testRedactedAndDetailedDiagnostics() throws {
+        var b=MeterBook()
+        b=try XCTUnwrap(b.withProfile(.init(id:.one,name:"NEVER_PRINT_TEST_STORE",price:0.8375)))
+        b.readings=[.init(floor:.one,date:t,balance:9834.12)]
+        let c=Recharge.payment(floor:.one,date:t.addingTimeInterval(300),amount:7385.25,actual:nil,price:0.8375,note:"NEVER_PRINT_NOTE")
+        b=b.recording(c)
+        var trail=DiagnosticTrail()
+        for i in 0..<300 { trail.record("photo.selected",meter:.one,count:i,at:t) }
+        XCTAssertEqual(trail.events.count,240)
+        XCTAssertEqual(trail.events.first?.count,60)
+        for detailed in [false,true] {
+            let report=DiagnosticReport(book:b,trail:trail,metadata:["version":"test"],details:detailed,now:t.addingTimeInterval(600))
+            let data=try report.encoded()
+            let text=String(decoding:data,as:UTF8.self)
+            let object=try XCTUnwrap(JSONSerialization.jsonObject(with:data) as? [String:Any])
+            XCTAssertEqual(object["ledger"] != nil,detailed)
+            XCTAssertTrue(text.contains("meter-1"))
+            for s in ["NEVER_PRINT",c.id.uuidString,b.readings[0].id.uuidString] { XCTAssertFalse(text.contains(s)) }
+            for s in ["7385.25","9834.12","0.8375"] { XCTAssertEqual(text.contains(s),detailed) }
+            XCTAssertThrowsError(try JSONDecoder().decode(MeterBook.self,from:data))
+        }
+    }
+}

@@ -21,18 +21,20 @@ final class MeterStore: ObservableObject {
                 book = value
             }
         } catch {
+            Diagnostics.shared.note("load.failed",nil,(error as NSError).code)
             canWrite = false
             errorMessage = "读取本地记录失败。为防止覆盖旧数据，已暂停写入，可从备份恢复。"
         }
     }
 
     @discardableResult
-    private func commit(_ new: MeterBook, restoring: Bool = false) -> Bool {
+    private func commit(_ new: MeterBook, restoring: Bool = false, event:String = "data.saved", meter:MeterFloor? = nil) -> Bool {
         guard canWrite || restoring else {
             errorMessage = "当前数据读取失败，请先恢复备份。"
             return false
         }
         guard new.validated() else {
+            Diagnostics.shared.note("save.invalid",meter)
             errorMessage = "数据格式不正确，请检查输入。"
             return false
         }
@@ -42,8 +44,10 @@ final class MeterStore: ObservableObject {
             try encoder.encode(new).write(to: file, options: .atomic)
             book = new
             canWrite = true
+            Diagnostics.shared.note(event,meter)
             return true
         } catch {
+            Diagnostics.shared.note("save.failed",meter,(error as NSError).code)
             errorMessage = "保存失败：\(error.localizedDescription)"
             return false
         }
@@ -57,12 +61,14 @@ final class MeterStore: ObservableObject {
         }
         var next = book
         next.readings += records
-        return commit(next)
+        guard commit(next,event:"readings.batch") else { return false }
+        for row in records { Diagnostics.shared.note(row.source == .photo ? "reading.photo" : "reading.manual",row.floor) }
+        return true
     }
 
     func saveProfile(_ item: MeterProfile) -> Bool {
         guard let next = book.withProfile(item) else { return false }
-        return commit(next)
+        return commit(next,event:"meter.saved",meter:item.id)
     }
 
     func removeEmptyMeter(_ id: MeterFloor) -> Bool {
@@ -83,43 +89,56 @@ final class MeterStore: ObservableObject {
             errorMessage = "找不到原始抄表记录。"
             return false
         }
-        next.readings[index] = MeterReading(id: id, floor: floor, date: date, balance: balance, source: source)
-        return commit(next)
+        let origin: ReadingSource = next.readings[index].source == .recharge ? .recharge : source
+        next.readings[index] = MeterReading(id: id, floor: floor, date: date, balance: balance, source: origin)
+        return commit(next,event:"reading.edited",meter:floor)
     }
 
     @discardableResult
-    func saveRecharge(_ item: Recharge, afterBalance: Double? = nil) -> Bool {
+    func saveRecharge(_ item: Recharge, afterBalance: Double? = nil, completing previous: Recharge? = nil) -> Bool {
+        if let previous {
+            guard previous.id == item.id, previous.floor == item.floor, book.recharges.contains(previous) else {
+                errorMessage = "这笔交费已经更新，请重新打开后核对。"
+                return false
+            }
+        } else if book.recharges.contains(where: { $0.id == item.id }) {
+            return true
+        } else if book.incompletePayment(item.floor) != nil {
+            errorMessage = "这块表有待补的交费，请返回首页点「补填金额」。"
+            return false
+        }
         guard item.date <= Date().addingTimeInterval(60) else {
             errorMessage = "交费时间不能晚于当前时间。"
             return false
         }
-        return commit(book.recording(item, measuredBalance:afterBalance))
+        let event = previous != nil ? "payment.completed" : (item.isBlankMarker && afterBalance == nil ? "payment.marked" : "payment.saved")
+        return commit(book.recording(item, measuredBalance:afterBalance),event:event,meter:item.floor)
     }
 
     @discardableResult
     func updateSettings(_ settings: MeterSettings) -> Bool {
         var next = book
         next.settings = settings
-        return commit(next)
+        return commit(next,event:"settings.saved")
     }
 
     @discardableResult
     func deleteReading(_ id: UUID) -> Bool {
         var next = book
         next.readings.removeAll { $0.id == id }
-        return commit(next)
+        return commit(next,event:"reading.deleted",meter:book.readings.first { $0.id == id }?.floor)
     }
 
     @discardableResult
     func deleteRecharge(_ id: UUID) -> Bool {
         var next = book
         next.recharges.removeAll { $0.id == id }
-        return commit(next)
+        return commit(next,event:"payment.deleted",meter:book.recharges.first { $0.id == id }?.floor)
     }
 
     @discardableResult
     func replace(with value: MeterBook) -> Bool {
-        commit(value, restoring: true)
+        commit(value, restoring:true,event:"backup.restored")
     }
 }
 
