@@ -36,15 +36,6 @@ jobs:
           xcodebuild -version
           swift --version
           xcrun --sdk iphoneos --show-sdk-version
-          xcrun simctl list devices available | grep "iPhone Duo" || true
-      - name: Start iPhone Duo simulator while testing
-        continue-on-error: true
-        run: bash Tools/smoke.sh prepare
-      - name: Test calculation engine
-        run: |
-          swift test
-          cc -std=c11 -O2 -Wall -Wextra -Werror BarPower/Segments.c Tests/check_segments.c -lm -o /tmp/check_segments
-          /tmp/check_segments
       - name: Build native iOS App (unsigned)
         shell: bash
         run: |
@@ -82,6 +73,13 @@ jobs:
           name: Build-log
           path: build.log
           if-no-files-found: ignore
+      - name: Test calculation engine
+        run: |
+          swift test
+          cc -std=c11 -O2 -Wall -Wextra -Werror BarPower/Segments.c Tests/check_segments.c -lm -o /tmp/check_segments
+          /tmp/check_segments
+      - name: Prepare Duo simulator
+        run: bash Tools/smoke.sh prepare
       - name: Run iPhone Duo simulator smoke test with synthetic data
         timeout-minutes: 16
         run: bash Tools/smoke.sh
