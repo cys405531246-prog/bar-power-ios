@@ -1,0 +1,53 @@
+name: Build iOS IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Xcode
+        run: xcodebuild -version && swift --version
+      - name: Test calculation engine
+        run: swift test
+      - name: Build native iOS App (unsigned)
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild -project BarPower.xcodeproj -scheme BarPower -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tee build.log
+      - name: Package unsigned IPA for personal re-signing
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APP="build/Build/Products/Release-iphoneos/BarPower.app"
+          test -f "$APP/BarPower"
+          plutil -p "$APP/Info.plist"
+          file "$APP/BarPower"
+          mkdir -p Payload
+          ditto "$APP" "Payload/BarPower.app"
+          ditto -c -k --keepParent Payload BarPower-unsigned.ipa
+          unzip -t BarPower-unsigned.ipa
+          shasum -a 256 BarPower-unsigned.ipa > BarPower-unsigned.ipa.sha256
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BarPower-IPA
+          path: |
+            BarPower-unsigned.ipa
+            BarPower-unsigned.ipa.sha256
+          retention-days: 30
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-log
+          path: build.log
+          if-no-files-found: ignore
