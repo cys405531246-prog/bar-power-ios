@@ -82,7 +82,7 @@ struct ReadingForm: View {
             }
             Section("剩余电量") {
                 HStack {
-                    TextField("例如 722.33", text: $value)
+                    TextField("输入仪表余量", text: $value)
                         .keyboardType(.decimalPad)
                         .font(.system(.title2, design: .rounded, weight: .semibold))
                         .monospacedDigit()
@@ -143,6 +143,8 @@ struct ReadingForm: View {
         value = ""
         scanning = true
         source = .photo
+        if original == nil { date = Date() }
+        focused = false
         Task {
             let values = await MeterOCR.recognize(photo)
             guard scanID == token else { return }
@@ -151,6 +153,7 @@ struct ReadingForm: View {
             if let best = values.first {
                 value = best.text
             } else {
+                source = .manual
                 message = "没有可靠识别出数字，请在下方手动录入。"
             }
         }

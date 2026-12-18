@@ -61,7 +61,7 @@ struct SettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                LabeledContent("版本", value: "1.0")
+                LabeledContent("版本", value: "1.0.1")
                 Text("预测来源是你确认过的读数与充值记录，不是电表的联网实时数据。")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -50,7 +50,7 @@ final class MeterCoreTests: XCTestCase {
         XCTAssertEqual(MeterMath.operatingHours(from: start, to: end, settings: settings), 7, accuracy: 0.001)
     }
     func testParserAndValidation() {
-        XCTAssertEqual(AmountParser.value("0722.33"), 722.33)
+        XCTAssertEqual(AmountParser.value("0456.78"), 456.78)
         XCTAssertNil(AmountParser.value("-1"))
         XCTAssertNil(AmountParser.value("NaN"))
         XCTAssertTrue(MeterBook().validated())

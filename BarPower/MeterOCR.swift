@@ -15,9 +15,12 @@ enum MeterOCR {
     private static let context = CIContext(options: [.useSoftwareRenderer: false])
 
     static func recognize(_ image: UIImage) async -> [OCRCandidate] {
-        await Task.detached(priority: .userInitiated) {
+        await Task.detached(priority: .userInitiated) { () -> [OCRCandidate] in
             let normalized = normalize(image)
             guard let cg = normalized.cgImage else { return [] }
+            if let exact = readSegments(cg) {
+                return [OCRCandidate(text: exact, score: 2)]
+            }
             var best: [String: Float] = [:]
             let roi = CGRect(x: 0.06, y: 0.19, width: 0.88, height: 0.65)
             let display = CGRect(x: 0.23, y: 0.30, width: 0.54, height: 0.40)
@@ -65,6 +68,21 @@ enum MeterOCR {
             return best.map { OCRCandidate(text: $0.key, score: $0.value) }
                 .sorted { $0.score > $1.score }.prefix(6).map { $0 }
         }.value
+    }
+
+    private static func readSegments(_ image: CGImage) -> String? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0, w <= 2400, h <= 2400 else { return nil }
+        let flags = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: 4 * w, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: flags),
+              let data = context.data else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let hundredths = withExtendedLifetime(context) {
+            BPReadDisplay(data.assumingMemoryBound(to: UInt8.self), Int32(w), Int32(h))
+        }
+        guard hundredths >= 0 else { return nil }
+        return String(format: "%d.%02d", hundredths / 100, hundredths % 100)
     }
 
     private static func numericCandidates(_ text: String) -> [String] {

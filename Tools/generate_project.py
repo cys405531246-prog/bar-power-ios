@@ -17,6 +17,11 @@ for n in source_names:
     ref=put('ref:'+n,f'isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = {q(n)}; sourceTree = "<group>";')
     apprefs.append(ref)
     builds.append(put('build:'+n,f'isa = PBXBuildFile; fileRef = {ref};'))
+for n, ft in [('Segments.h','sourcecode.c.h'), ('Segments.c','sourcecode.c.c')]:
+    ref=put('ref:'+n,f'isa = PBXFileReference; lastKnownFileType = {ft}; path = {q(n)}; sourceTree = "<group>";')
+    apprefs.append(ref)
+    if n.endswith('.c'):
+        builds.append(put('build:'+n,f'isa = PBXBuildFile; fileRef = {ref};'))
 core_ref=put('ref:MeterCore.swift','isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeterCore.swift; sourceTree = "<group>";')
 builds.append(put('build:MeterCore.swift',f'isa = PBXBuildFile; fileRef = {core_ref};'))
 asset_ref=put('ref:assets','isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>";')
@@ -35,7 +40,7 @@ def cfg(key, name, d):
     settings=' '.join(f'{k} = {q(v) if isinstance(v,str) else v};' for k,v in d.items())
     return put(key,f'isa = XCBuildConfiguration; buildSettings = {{ {settings} }}; name = {name};')
 project_base={'ALWAYS_SEARCH_USER_PATHS':'NO','CLANG_ENABLE_MODULES':'YES','CLANG_ENABLE_OBJC_ARC':'YES','IPHONEOS_DEPLOYMENT_TARGET':'17.0','SDKROOT':'iphoneos','SWIFT_VERSION':'5.0','ENABLE_USER_SCRIPT_SANDBOXING':'YES'}
-target_base={'ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME':'AccentColor','CODE_SIGN_STYLE':'Automatic','CURRENT_PROJECT_VERSION':'1','GENERATE_INFOPLIST_FILE':'NO','INFOPLIST_FILE':'BarPower/Info.plist','INFOPLIST_KEY_UIApplicationSceneManifest_Generation':'YES','IPHONEOS_DEPLOYMENT_TARGET':'17.0','LD_RUNPATH_SEARCH_PATHS':'$(inherited) @executable_path/Frameworks','MARKETING_VERSION':'1.0.0','PRODUCT_BUNDLE_IDENTIFIER':'com.nightoffice.barpower','PRODUCT_NAME':'BarPower','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','SUPPORTS_MACCATALYST':'NO','SWIFT_EMIT_LOC_STRINGS':'YES','SWIFT_VERSION':'5.0','TARGETED_DEVICE_FAMILY':'1,2'}
+target_base={'SWIFT_OBJC_BRIDGING_HEADER':'BarPower/Segments.h','ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME':'AccentColor','CODE_SIGN_STYLE':'Automatic','CURRENT_PROJECT_VERSION':'2','GENERATE_INFOPLIST_FILE':'NO','INFOPLIST_FILE':'BarPower/Info.plist','INFOPLIST_KEY_UIApplicationSceneManifest_Generation':'YES','IPHONEOS_DEPLOYMENT_TARGET':'17.0','LD_RUNPATH_SEARCH_PATHS':'$(inherited) @executable_path/Frameworks','MARKETING_VERSION':'1.0.1','PRODUCT_BUNDLE_IDENTIFIER':'com.nightoffice.barpower','PRODUCT_NAME':'BarPower','SUPPORTED_PLATFORMS':'iphoneos iphonesimulator','SUPPORTS_MACCATALYST':'NO','SWIFT_EMIT_LOC_STRINGS':'YES','SWIFT_VERSION':'5.0','TARGETED_DEVICE_FAMILY':'1,2'}
 pc=[];tc=[]
 for name in ['Debug','Release']:
     p=dict(project_base,DEBUG_INFORMATION_FORMAT='dwarf' if name=='Debug' else 'dwarf-with-dsym',SWIFT_OPTIMIZATION_LEVEL='-Onone' if name=='Debug' else '-O',ENABLE_TESTABILITY='YES' if name=='Debug' else 'NO')
@@ -60,4 +65,4 @@ ref=f'<BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="{ta
  <ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
 </Scheme>
 ''')
-print('Generated project containing',len(builds),'Swift source files')
+print('Generated project containing',len(builds),'source files')
