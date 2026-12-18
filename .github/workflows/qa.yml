@@ -1,0 +1,17 @@
+name: Verify ledger and reminder edge cases
+on:
+  push:
+    branches: [qa/check-1-1-1]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+      - name: Exercise release model with synthetic events
+        run: |
+          swiftc Core/MeterCore.swift Tools/QA/main.swift -o /tmp/meter-qa
+          /tmp/meter-qa
+          swift test
