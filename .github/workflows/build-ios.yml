@@ -68,3 +68,14 @@ jobs:
           name: Build-log
           path: build.log
           if-no-files-found: ignore
+      - name: Run iPhone simulator smoke test with synthetic data
+        timeout-minutes: 7
+        run: bash Tools/smoke.sh
+      - name: Upload simulator previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Simulator-review
+          path: preview/*.png
+          if-no-files-found: ignore
+          retention-days: 5

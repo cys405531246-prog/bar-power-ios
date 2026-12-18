@@ -6,6 +6,7 @@ struct ReminderAction: Equatable {
     enum Kind: Equatable { case paid, read }
     var kind: Kind
     var floor: MeterFloor
+    var readingID: String? = nil
 }
 
 @MainActor
@@ -37,16 +38,12 @@ final class ReminderDelegate: NSObject, UNUserNotificationCenterDelegate {
         let raw = response.notification.request.content.userInfo["floor"] as? String
         if let raw, let floor = MeterFloor(rawValue: raw) {
             if response.actionIdentifier == "MARK_PAID" {
-                // Stop this floor immediately; the foreground app records the payment.
-                let urgentIDs = (0..<28).map { "power.\(floor.rawValue).futureUrgent.\($0)" }
-                center.removePendingNotificationRequests(withIdentifiers: urgentIDs + [
-                    "power.\(floor.rawValue).urgentHourly",
-                    "power.\(floor.rawValue).urgentNow",
-                    "power.\(floor.rawValue).warning",
-                    "power.\(floor.rawValue).warningNow",
-                    "power.\(floor.rawValue).stale"
-                ])
-                Task { @MainActor in ReminderBridge.shared.action = ReminderAction(kind: .paid, floor: floor) }
+                // The app checks that the notification belongs to the current
+                // reading and commits the payment before retiring its alerts.
+                let source = response.notification.request.content.userInfo["readingID"] as? String
+                Task { @MainActor in
+                    ReminderBridge.shared.action = ReminderAction(kind: .paid, floor: floor, readingID: source)
+                }
             } else if response.actionIdentifier == "NEW_READING" || response.actionIdentifier == UNNotificationDefaultActionIdentifier {
                 Task { @MainActor in ReminderBridge.shared.action = ReminderAction(kind: .read, floor: floor) }
             }
@@ -89,9 +86,13 @@ final class ReminderManager: ObservableObject {
     }
 
     func refresh(_ book: MeterBook) {
-        refreshTask?.cancel()
+        let prior = refreshTask
+        prior?.cancel()
         refreshTask = Task { [weak self] in
-            guard let self else { return }
+            // Serialize outstanding UNUserNotificationCenter writes. A payment
+            // should never race an older task that is still adding requests.
+            await prior?.value
+            guard let self, !Task.isCancelled else { return }
             await self.rebuild(book)
         }
     }
@@ -126,89 +127,84 @@ final class ReminderManager: ObservableObject {
         return c
     }
 
-    private func request(_ id: String, floor: MeterFloor, title: String, body: String, seconds: TimeInterval, repeats: Bool = false, paidAction: Bool = true) -> UNNotificationRequest {
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(repeats ? 60 : 1, seconds), repeats: repeats)
-        return UNNotificationRequest(identifier: "power.\(floor.rawValue).\(id)", content: content(floor: floor, title: title, body: body, paidAction: paidAction), trigger: trigger)
+    private func request(for item: PowerNotice, source: String) -> UNNotificationRequest {
+        let title: String
+        let body: String
+        switch item.kind {
+        case .warning:
+            title = "低电量预警"
+            body = "余量或可用天数已到预警线，请核对电表并安排充值。"
+        case .urgent:
+            title = "紧急电量预警"
+            body = "按最新抄表和耗电估算，电量可能即将用尽。充值后长按通知，点「已交费」。"
+        case .futureWarning:
+            title = "预计电量偏低"
+            body = "按以往耗电速度推算，可能已到预警线。请核对电表并安排充值。"
+        case .futureUrgent:
+            title = "预计电量即将用尽"
+            body = "请尽快查看实际余量。已充值可长按通知，点「已交费」停止本层提醒。"
+        case .update:
+            title = "该抄表了"
+            body = "请拍照或手动输入最新剩余电量，校准用电预测。"
+        case .afterPayment:
+            title = "请补拍缴费后的电表"
+            body = "已停止旧预警，请更新余额以恢复本层用电预测。"
+        }
+        let c = content(floor: item.floor, title: title, body: body, paidAction: item.allowsPayment)
+        c.userInfo = ["floor":item.floor.rawValue, "readingID":source]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval:item.delay, repeats:item.repeats)
+        return UNNotificationRequest(identifier:item.id, content:c, trigger:trigger)
     }
 
     private func rebuild(_ book: MeterBook) async {
-        authorization = await center.notificationSettings().authorizationStatus
+        let status = await center.notificationSettings().authorizationStatus
         guard !Task.isCancelled else { return }
+        authorization = status
         let old = await center.pendingNotificationRequests()
-        let oldPower = old.filter { $0.identifier.hasPrefix("power.") && $0.identifier != "power.test" }
-        let oldIDs = Set(oldPower.map(\.identifier))
         guard !Task.isCancelled else { return }
-        guard book.settings.notificationEnabled, [.authorized, .provisional, .ephemeral].contains(authorization) else {
-            center.removePendingNotificationRequests(withIdentifiers: oldPower.map(\.identifier))
-            return
-        }
+        let managed = old.filter { $0.identifier.hasPrefix("power.") && $0.identifier != "power.test" }
+        let enabled = book.settings.notificationEnabled && [.authorized,.provisional,.ephemeral].contains(status)
+        let notices = enabled ? PowerNotice.plan(book: book, now: Date()) : []
+        let desired = Set(notices.map(\.id))
+        let obsolete = managed.filter { !desired.contains($0.identifier) }.map(\.identifier)
+        if !obsolete.isEmpty { center.removePendingNotificationRequests(withIdentifiers: obsolete) }
+        let stale = await center.deliveredNotifications()
+        guard !Task.isCancelled else { return }
+        let dismissed = stale.filter { shown in
+            let c = shown.request.content
+            guard let key = c.userInfo["floor"] as? String, let floor = MeterFloor(rawValue:key) else { return false }
+            return !enabled || book.pendingReadingAfterPayment(floor)
+                || (c.userInfo["readingID"] as? String) != book.lastReading(floor)?.id.uuidString
+                || (c.categoryIdentifier == "POWER_ALERT" && !notices.contains { $0.floor == floor && $0.allowsPayment && $0.repeats })
+        }.map { $0.request.identifier }
+        if !dismissed.isEmpty { center.removeDeliveredNotifications(withIdentifiers:dismissed) }
         scheduleError = nil
-        let now = Date()
-        let s = book.settings
-        var wanted: [UNNotificationRequest] = []
-        var keep: Set<String> = []
+        guard enabled else { return }
+
+        let existing = Dictionary(uniqueKeysWithValues: managed.map { ($0.identifier,$0) })
+        let capacity = max(0, 64 - (old.count - managed.count))
+        var sources: [MeterFloor:String] = [:]
         for floor in MeterFloor.allCases {
-            let prefix = "power.\(floor.rawValue)."
-            let f = MeterMath.forecast(book: book, floor: floor, now: now)
-            if f.pendingAfterPayment {
-                // Do not resume low-balance warnings after payment without a fresh balance.
-                if let paid = book.lastRecharge(floor) {
-                    let wait = max(60, paid.date.addingTimeInterval(86400).timeIntervalSince(now))
-                    if oldIDs.contains(prefix + "stale"), wait <= 60 {
-                        keep.insert(prefix + "stale")
-                    } else {
-                        wanted.append(request("stale", floor: floor, title: "请补拍电表", body: "已记录缴费，请录入充值后的剩余电量，重新计算预警。", seconds: wait, paidAction: false))
-                    }
-                }
-                continue
-            }
-            guard let reading = f.reading else { continue }
-            let warningText = "电量偏低，请尽快核对电表并安排充值。若已充值，点「已交费」停止旧提醒。"
-            let urgentText = "电量可能临近用尽，请立即核对并充值。点「已交费」停止此轮提醒。"
-            if f.level == .urgent {
-                let repeatingID = prefix + "urgentHourly"
-                if oldIDs.contains(repeatingID) {
-                    keep.insert(repeatingID)
-                } else {
-                    wanted.append(request("urgentNow", floor: floor, title: "紧急电量预警", body: urgentText, seconds: 2))
-                    wanted.append(request("urgentHourly", floor: floor, title: "紧急电量预警", body: urgentText, seconds: 3600, repeats: true))
-                }
-            } else {
-                if f.level == .warning {
-                    if oldPower.contains(where: { $0.identifier == prefix + "warning" && ($0.trigger?.repeats ?? false) }) {
-                        keep.insert(prefix + "warning")
-                    } else {
-                        wanted.append(request("warningNow", floor: floor, title: "低电量预警", body: warningText, seconds: 2))
-                        wanted.append(request("warning", floor: floor, title: "低电量预警", body: warningText, seconds: 24 * 3600, repeats: true))
-                    }
-                } else if let hours = MeterMath.hoursUntilThreshold(forecast: f, kWh: s.warningKWh, days: s.warningDays) {
-                    wanted.append(request("warning", floor: floor, title: "预计低电量", body: "按最近耗电速度推算，可能已进入缴费预警范围。请核对电表。", seconds: max(60, hours * 3600)))
-                }
-                if let hours = MeterMath.hoursUntilThreshold(forecast: f, kWh: s.urgentKWh, days: s.urgentDays) {
-                    // iOS cannot reliably launch arbitrary background code at a future instant.
-                    // Pre-schedule 28 hourly alerts. Once the app is opened in the urgent state,
-                    // these are replaced by an unlimited recurring hourly request.
-                    for i in 0..<28 {
-                        wanted.append(request("futureUrgent.\(i)", floor: floor, title: "预计紧急电量", body: urgentText + "（基于历史读数估算）",
-                                              seconds: max(60, hours * 3600) + Double(i * 3600)))
-                    }
-                }
-            }
-            let staleAt = reading.date.addingTimeInterval(s.staleHours * 3600)
-            let wait = max(60, staleAt.timeIntervalSince(now))
-            if oldIDs.contains(prefix + "stale"), wait <= 60 {
-                keep.insert(prefix + "stale")
-            } else {
-                wanted.append(request("stale", floor: floor, title: "更新电表读数", body: "已有一段时间未抄表。拍照或手动输入最新剩余电量，提高断电预测准确度。", seconds: wait, paidAction: false))
-            }
+            sources[floor] = book.lastReading(floor)?.id.uuidString ?? ""
         }
-        guard !Task.isCancelled else { return }
-        center.removePendingNotificationRequests(withIdentifiers: oldPower.filter { !keep.contains($0.identifier) }.map(\.identifier))
-        // No more than 64 outstanding iOS local notification requests.
-        let maxNew = max(0, 64 - keep.count - old.filter { !$0.identifier.hasPrefix("power.") || $0.identifier == "power.test" }.count)
-        for item in wanted.prefix(maxNew) {
+        for item in notices.prefix(capacity) {
             guard !Task.isCancelled else { return }
-            do { try await center.add(item) }
+            let source = sources[item.floor] ?? ""
+            let prefix = "power.\(item.floor.rawValue)."
+            if item.key == "urgentNow" || item.key == "warningNow" {
+                let ongoing = prefix + (item.key == "urgentNow" ? "urgentHourly" : "warning")
+                if let previous = existing[ongoing], previous.trigger?.repeats == true,
+                   (previous.content.userInfo["readingID"] as? String) == source { continue }
+            }
+            if let previous = existing[item.id],
+               previous.trigger?.repeats == item.repeats,
+               (previous.content.userInfo["readingID"] as? String) == source {
+                if item.repeats { continue }
+                if let oldTrigger = previous.trigger as? UNTimeIntervalNotificationTrigger,
+                   let when = oldTrigger.nextTriggerDate(), abs(when.timeIntervalSinceNow - item.delay) < 10 { continue }
+            }
+            // Identical request IDs update in place, leaving other floors' timers intact.
+            do { try await center.add(request(for:item,source:source)) }
             catch { scheduleError = error.localizedDescription }
         }
     }

@@ -1,5 +1,6 @@
 import SwiftUI
 import UserNotifications
+import UIKit
 
 private enum RootSheet: Identifiable {
     case reading(MeterFloor)
@@ -50,6 +51,14 @@ struct RootView: View {
             selectedTab = 0
             switch action.kind {
             case .paid:
+                // Ignore taps on an old alert after an intervening payment
+                // or a newer reading, without silencing the other meter.
+                guard !store.book.pendingReadingAfterPayment(action.floor),
+                      let reading = store.book.lastReading(action.floor),
+                      action.readingID == nil || action.readingID == reading.id.uuidString else {
+                    reminders.dismissDeliveredFloor(action.floor)
+                    return
+                }
                 if store.addRecharge(floor: action.floor, amount: nil, addedKWh: nil, afterBalance: nil, note: "通知中标记已交费") {
                     reminders.dismissDeliveredFloor(action.floor)
                     paidFloor = action.floor
@@ -129,7 +138,7 @@ struct DashboardView: View {
                                 Divider()
                                 StatCell(label: "估算电费", value: (total * store.book.settings.pricePerKWh).moneyText)
                             }
-                            Text("需要至少两次有效读数；未记录的充值区间不会计入消耗。")
+                            Text("每层至少抄表两次。充值度数未知时跳过该区间。")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }
@@ -154,7 +163,9 @@ struct DashboardView: View {
                         Text(store.book.settings.notificationEnabled ? reminders.statusText : "已关闭").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if reminders.authorization == .notDetermined && store.book.settings.notificationEnabled {
+                    if reminders.authorization == .denied && store.book.settings.notificationEnabled {
+                        Link("去设置", destination: URL(string: UIApplication.openSettingsURLString)!)
+                    } else if reminders.authorization == .notDetermined && store.book.settings.notificationEnabled {
                         Button("开启") { Task { await reminders.requestPermission(book: store.book) } }
                             .buttonStyle(.borderedProminent)
                     }
@@ -219,7 +230,7 @@ struct MeterCard: View {
                 if let date = forecast.projectedEmpty {
                     Text("预计用尽：\(date.meterDateText)").font(.caption).foregroundStyle(tint)
                 }
-                if let rate = forecast.rate {
+                if !forecast.pendingAfterPayment, let rate = forecast.rate {
                     if rate.split {
                         Text("营业 \(rate.operatingHourly?.kwhText ?? "—") 度/时 · 闭店 \(rate.closedHourly?.kwhText ?? "—") 度/时")
                             .font(.caption2).foregroundStyle(.secondary)

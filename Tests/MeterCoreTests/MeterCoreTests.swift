@@ -56,3 +56,76 @@ final class MeterCoreTests: XCTestCase {
         XCTAssertTrue(MeterBook().validated())
     }
 }
+
+extension MeterCoreTests {
+    func testHourlyActionsStayIndependentAfterPayment() {
+        var b = MeterBook()
+        b.readings = [.init(floor: .one, date: t, balance: 70), .init(floor: .two, date: t, balance: 100)]
+        let initial = PowerNotice.plan(book:b,now:t)
+        XCTAssertEqual(initial.filter { $0.repeats && $0.delay == 3600 }.count,2)
+        let paid = t.addingTimeInterval(60)
+        b.recharges = [.init(floor: .one,date:paid,amount:nil,addedKWh:nil)]
+        let updated = PowerNotice.plan(book:b,now:paid)
+        XCTAssertFalse(updated.contains { $0.floor == .one && $0.allowsPayment })
+        XCTAssertTrue(updated.contains { $0.floor == .one && $0.kind == .afterPayment && $0.delay == 86400 })
+        XCTAssertTrue(updated.contains { $0.floor == .two && $0.repeats && $0.delay == 3600 })
+        b.readings.append(.init(floor:.one,date:paid.addingTimeInterval(60),balance:500))
+        XCTAssertEqual(MeterMath.forecast(book:b,floor:.one,now:paid.addingTimeInterval(60)).level, .normal)
+        XCTAssertTrue(MeterMath.intervals(book:b,floor:.one).isEmpty)
+        b.settings.notificationEnabled = false
+        XCTAssertTrue(PowerNotice.plan(book:b,now:paid).isEmpty)
+    }
+
+    func testFutureScheduleBudgetAndFirstTrigger() {
+        var b = MeterBook()
+        for floor in MeterFloor.allCases {
+            b.readings += [.init(floor:floor,date:t.addingTimeInterval(-86400),balance:550),
+                           .init(floor:floor,date:t,balance:450)]
+        }
+        let notices = PowerNotice.plan(book:b,now:t)
+        XCTAssertLessThanOrEqual(notices.count,62)
+        XCTAssertEqual(Set(notices.map(\.id)).count,notices.count)
+        for floor in MeterFloor.allCases {
+            let future = notices.filter { $0.floor == floor && $0.kind == .futureUrgent }
+            XCTAssertEqual(future.count,28)
+            XCTAssertEqual(future.first?.delay ?? -1,84*3600,accuracy:0.01)
+            XCTAssertEqual(future.last?.delay ?? -1,111*3600,accuracy:0.01)
+            XCTAssertEqual(notices.first { $0.floor == floor && $0.kind == .futureWarning }?.delay ?? -1,36*3600,accuracy:0.01)
+        }
+    }
+
+    func testMixedOvernightIntervalsAndThresholdTiming() {
+        var b = MeterBook()
+        let start = b.settings.businessCalendar.date(from: DateComponents(year:2026,month:1,day:1,hour:19))!
+        // Seven hours open at 10 kWh/h; one hour of cleanup at 1 kWh/h.
+        b.readings = [.init(floor:.one,date:start,balance:307),
+                      .init(floor:.one,date:start.addingTimeInterval(8*3600),balance:236),
+                      .init(floor:.one,date:start.addingTimeInterval(24*3600),balance:220)]
+        let now = start.addingTimeInterval(24*3600)
+        let f = MeterMath.forecast(book:b,floor:.one,now:now)
+        XCTAssertEqual(f.rate?.operatingHourly ?? -1,10,accuracy:0.0001)
+        XCTAssertEqual(f.rate?.closedHourly ?? -1,1,accuracy:0.0001)
+        XCTAssertEqual(f.rate?.daily ?? -1,87,accuracy:0.0001)
+        XCTAssertEqual(f.rate?.hoursToUse(20,from:now) ?? -1,2,accuracy:0.001)
+        XCTAssertEqual(f.rate?.hoursToUse(74,from:now) ?? -1,11,accuracy:0.001)
+        XCTAssertEqual(MeterMath.hoursUntilThreshold(forecast:f,kWh:200,days:0) ?? -1,2,accuracy:0.001)
+    }
+
+    func testAgingEstimateCannotRevertToStaleHighBalance() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.two,date:t, balance:510),.init(floor:.two,date:t.addingTimeInterval(86400), balance:480)]
+        let f=MeterMath.forecast(book:b,floor:.two,now:t.addingTimeInterval(17*86400))
+        XCTAssertEqual(f.shownBalance,0)
+        XCTAssertEqual(f.level,.urgent)
+    }
+
+    func testOneReadingDoesNotInventConsumption() {
+        var b=MeterBook()
+        b.readings=[.init(floor:.one,date:t,balance:900)]
+        let f=MeterMath.forecast(book:b,floor:.one,now:t.addingTimeInterval(172800))
+        XCTAssertNil(f.estimatedBalance)
+        XCTAssertNil(f.daysLeft)
+        XCTAssertEqual(PowerNotice.plan(book:b,now:t).map(\.kind),[.update])
+        XCTAssertNil(AmountParser.value("1e3"))
+    }
+}
