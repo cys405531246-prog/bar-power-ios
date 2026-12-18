@@ -20,13 +20,25 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror BarPower/Segments.c Tests/check_segments.c -lm -o /tmp/check_segments
           /tmp/check_segments
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
-      - name: Verify Xcode
-        run: xcodebuild -version && swift --version
-      - name: Start iPhone simulator while testing
+      - name: Select the iPhone Duo SDK
+        run: |
+          for dir in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode.app; do
+            if test -d "$dir"; then
+              export DEVELOPER_DIR="$dir/Contents/Developer"
+              echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun simctl list devices available | grep "iPhone Duo" || true
+      - name: Start iPhone Duo simulator while testing
+        continue-on-error: true
         run: bash Tools/smoke.sh prepare
       - name: Test calculation engine
         run: |
@@ -70,7 +82,7 @@ jobs:
           name: Build-log
           path: build.log
           if-no-files-found: ignore
-      - name: Run iPhone simulator smoke test with synthetic data
+      - name: Run iPhone Duo simulator smoke test with synthetic data
         timeout-minutes: 16
         run: bash Tools/smoke.sh
       - name: Upload simulator previews

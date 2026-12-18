@@ -4,9 +4,9 @@ set -euo pipefail
 choose="$(xcrun simctl list devices available -j | python3 -c '
 import sys,json
 d=json.load(sys.stdin)["devices"]
-pairs=[(k,x) for k,v in d.items() if "iOS-" in k for x in v if x["name"].startswith("iPhone")]
-assert pairs, "No iPhone simulator installed"
-pick=min(pairs,key=lambda t:("iOS-18-" not in t[0],t[0],"Pro" in t[1]["name"],t[1]["name"]))
+pairs=[(k,x) for k,v in d.items() if "iOS-" in k for x in v if "iPhone Duo" in x["name"]]
+assert pairs, "No iPhone Duo simulator installed"
+pick=min(pairs,key=lambda t:("iOS-27-2" not in t[0],t[0],"Pro" in t[1]["name"],t[1]["name"]))
 print(pick[1]["udid"])')"
 if [[ "${1:-}" == "prepare" ]]; then
     xcrun simctl boot "$choose" || true
@@ -17,12 +17,16 @@ xcodebuild -project BarPower.xcodeproj -scheme BarPower -configuration Debug -de
 xcrun simctl bootstatus "$choose" -b
 xcrun simctl install "$choose" sim-build/Build/Products/Debug-iphonesimulator/BarPower.app
 app=com.nightoffice.barpower
+shot() {
+    xcrun simctl io "$choose" screenshot --display=primary "preview/$1.png" || xcrun simctl io "$choose" screenshot "preview/$1.png"
+    xcrun simctl io "$choose" screenshot --display=primary-1 "preview/$1-inner.png" || true
+}
 launch() {
     result="$(xcrun simctl launch --terminate-running-process "$choose" "$app" -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)"
     echo "$result"
     pid="${result##* }"
-    sleep 6
-    xcrun simctl io "$choose" screenshot "preview/$1.png"
+    sleep 9
+    shot "$1"
     kill -0 "$pid" || { echo "App did not stay running"; exit 1; }
 }
 launch Welcome
@@ -48,5 +52,5 @@ PY
 launch Sample
 xcrun simctl ui "$choose" appearance dark
 sleep 2
-xcrun simctl io "$choose" screenshot preview/Dark.png
+shot Dark
 xcrun simctl shutdown "$choose"

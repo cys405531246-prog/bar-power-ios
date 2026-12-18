@@ -10,6 +10,11 @@ with zipfile.ZipFile(path) as ipa:
     assert info["CFBundleSupportedPlatforms"]==["iPhoneOS"]
     assert info["CFBundleIdentifier"]=="com.nightoffice.barpower"
     assert info.get('NSCameraUsageDescription')
+    assert not info.get("UIRequiresFullScreen")
+    sdk=info['DTSDKName'].removeprefix("iphoneos")
+    assert tuple(map(int,sdk.split(".")[:2])) >= (27,1), "Duo needs iOS 27.1 SDK or later"
+    print("Duo SDK",sdk)
+
     assert root+"Assets.car" in ipa.namelist()
     b=ipa.read(root+info["CFBundleExecutable"])
     assert struct.unpack_from('<II',b)==(0xfeedfacf,0x0100000c), "Expected arm64 iOS Mach-O"

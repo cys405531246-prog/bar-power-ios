@@ -104,23 +104,28 @@ struct DashboardView: View {
     let onEditMeter: (MeterProfile) -> Void
     let onRead: (MeterFloor) -> Void
     let onPaid: (MeterFloor) -> Void
-    private let columns = [GridItem(.adaptive(minimum: 315), spacing: 14, alignment: .top)]
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private func columns(available: CGFloat) -> [GridItem] {
+        let count = !typeSize.isAccessibilitySize && available >= 550 ? 2 : 1
+        return Array(repeating: GridItem(.flexible(minimum:0),spacing:14,alignment:.top),count:count)
+    }
 
     var body: some View {
         TimelineView(.periodic(from: Date(), by: 60)) { context in
             let now = context.date
             let forecasts = store.book.floors.map { MeterMath.forecast(book: store.book, floor: $0, now: now) }
+            GeometryReader { viewport in
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("电力总览").font(.largeTitle.bold())
+                            Text("电力总览").font(.largeTitle.bold()).lineLimit(1).minimumScaleFactor(0.72)
                             Text("共 \(store.book.floors.count) 块电表").font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button(action:onAdd) {
                             Label("添加电表",systemImage:"plus")
-                                .font(.subheadline.weight(.semibold)).padding(.vertical,4)
+                                .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8).padding(.vertical,4)
                         }.buttonStyle(.bordered).tint(PowerTheme.mint)
                     }
                     if forecasts.contains(where: { $0.level == .urgent }) {
@@ -131,7 +136,7 @@ struct DashboardView: View {
                         }
                         .padding(14).background(PowerTheme.critical.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
                     }
-                    LazyVGrid(columns: columns, spacing: 14) {
+                    LazyVGrid(columns: columns(available:viewport.size.width), spacing: 14) {
                         ForEach(forecasts, id: \.floor) { forecast in
                             MeterCard(forecast: forecast, settings: store.book.settings,
                                       onEdit: { if let profile = store.book.settings.profile(forecast.floor) { onEditMeter(profile) } },
@@ -163,8 +168,9 @@ struct DashboardView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(PowerTheme.background)
+            }
         }
-        .navigationBarHidden(true)
+        .toolbar(.hidden, for:.navigationBar)
     }
 
     private var notificationPanel: some View {
@@ -268,15 +274,15 @@ struct MeterCard: View {
                 }
                 HStack(spacing: 10) {
                     Button(action: onRead) {
-                        Label("拍照 / 录入", systemImage: "camera.fill")
+                        Label("录电量", systemImage: "camera.fill")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .lineLimit(1).minimumScaleFactor(0.72).frame(maxWidth: .infinity).padding(.vertical, 7)
                     }
                     .buttonStyle(.borderedProminent).tint(PowerTheme.mint)
                     Button(action: onPaid) {
                         Label("已交费", systemImage: "checkmark.circle")
                             .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity).padding(.vertical, 7)
+                            .lineLimit(1).minimumScaleFactor(0.72).frame(maxWidth: .infinity).padding(.vertical, 7)
                     }
                     .buttonStyle(.bordered).tint(PowerTheme.mint)
                 }
